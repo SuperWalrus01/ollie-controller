@@ -42,9 +42,55 @@ export const Commands = {
   powerState: () => ({ did: CORE, cid: 0x20, data: [] }),
   ping: () => ({ did: CORE, cid: 0x01, data: [] }),
   sleep: () => ({ did: CORE, cid: 0x22, data: [0, 0, 0, 0, 0] }),
+  /** Set Data Streaming: N, M (u16), MASK (u32), PCNT (u8), MASK2 (u32), all big-endian. */
+  setDataStreaming: ({ n, m, mask, pcnt, mask2 = 0 }) => ({
+    did: SPHERO, cid: 0x11,
+    data: [...u16(n), ...u16(m), ...u32(mask), pcnt & 0xff, ...u32(mask2)],
+  }),
 };
 
+const u16 = (v) => [(v >>> 8) & 0xff, v & 0xff];
+const u32 = (v) => [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff];
+
 export const ASYNC_COLLISION = 0x07;
+export const ASYNC_DATA_STREAMING = 0x03;
+
+// ---------- Data streaming ----------
+
+/** Field names for the mask bits we use. Unknown bits still count (as `m1_<bit>` / `m2_<bit>`) so ordering stays right. */
+const MASK1_FIELDS = { 18: 'pitch', 17: 'roll', 16: 'yaw' };
+const MASK2_FIELDS = { 27: 'odomX', 26: 'odomY', 25: 'accelOne', 24: 'veloX', 23: 'veloY' };
+
+export const STREAM_BITS = {
+  pitch: 0x00040000, roll: 0x00020000, yaw: 0x00010000,                 // MASK
+  odomX: 0x08000000, odomY: 0x04000000, accelOne: 0x02000000,            // MASK2
+  veloX: 0x01000000, veloY: 0x00800000,
+};
+
+/** 400 / 40 = 10 Hz, one sample per packet, stream forever. */
+export const STREAM_CONFIG = { n: 40, m: 1, mask: 0x00070000, pcnt: 0, mask2: 0x0f800000 };
+export const STREAM_OFF = { n: 40, m: 1, mask: 0, pcnt: 0, mask2: 0 };
+
+/** Field order in a streaming packet: highest→lowest bit of MASK, then highest→lowest of MASK2. */
+export function fieldOrder(mask, mask2 = 0) {
+  const names = [];
+  for (let bit = 31; bit >= 0; bit--) if ((mask >>> bit) & 1) names.push(MASK1_FIELDS[bit] ?? `m1_${bit}`);
+  for (let bit = 31; bit >= 0; bit--) if ((mask2 >>> bit) & 1) names.push(MASK2_FIELDS[bit] ?? `m2_${bit}`);
+  return names;
+}
+
+/** Decode streaming data (int16 big-endian per set bit). Returns null if the length doesn't match. */
+export function parseStreamingData(data, mask, mask2 = 0) {
+  const names = fieldOrder(mask, mask2);
+  if (data.length !== names.length * 2) return null;
+  const out = {};
+  names.forEach((name, i) => {
+    let v = (data[2 * i] << 8) | data[2 * i + 1];
+    if (v & 0x8000) v -= 0x10000;
+    out[name] = v;
+  });
+  return out;
+}
 
 /**
  * Reassembles response packets from arbitrarily chunked BLE notifications.

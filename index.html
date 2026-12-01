@@ -52,27 +52,65 @@
     <div class="infobar">
       <span id="battery" class="muted">🔋 —</span>
       <span id="reconnecting" class="warn small" hidden>Reconnecting…</span>
+      <span id="cruise-badge" class="accent small" hidden>CRUISE</span>
       <span id="collisions" class="orange" hidden></span>
-      <span id="script-badge" class="accent" hidden>▶ Script</span>
+    </div>
+    <div id="battery-warn" class="banner warn" hidden></div>
+    <div id="fence-warn" class="banner warn" hidden>Outside the fence — drive back toward home or tap Return home.</div>
+
+    <!-- Running sequence (trick / replay / navigation) -->
+    <div id="seq-bar" class="seq-bar" hidden>
+      <div class="seq-row"><span id="seq-label">Running…</span><span class="muted small">STOP cancels</span></div>
+      <div class="progress"><div id="seq-progress"></div></div>
     </div>
 
-    <section id="joy-pad" class="pad joystick" aria-label="Drive joystick">
-      <div class="ring"></div>
-      <div class="arrow">▲</div>
-      <div id="knob" class="knob"></div>
-    </section>
+    <div class="drive-cols">
+    <div class="col-controls">
+    <div class="seg-row">
+      <div class="seg" id="mode-seg" role="group" aria-label="Drive mode">
+        <button data-mode="beginner">Beginner</button>
+        <button data-mode="normal">Normal</button>
+        <button data-mode="sport">Sport</button>
+      </div>
+    </div>
+    <div class="seg-row">
+      <div class="seg" id="layout-seg" role="group" aria-label="Controls">
+        <button data-layout="joystick">Joystick</button>
+        <button data-layout="thumbs">Two-thumb</button>
+        <button data-layout="tank">Tank</button>
+      </div>
+      <button id="cruise-btn" class="chip" aria-pressed="false">Cruise</button>
+    </div>
 
-    <section id="aim-pad" class="pad panel" hidden>
-      <h2>Aim mode</h2>
-      <p class="muted small">Drag left/right until Ollie's blue tail light faces you, then tap <b>Done</b>.</p>
-      <div class="big-num"><span>⟷</span><span id="aim-deg">0°</span></div>
-    </section>
+    <div id="drive-area">
+      <section id="joy-pad" class="pad joystick" aria-label="Drive joystick">
+        <div class="ring"></div>
+        <div class="arrow">▲</div>
+        <div id="knob" class="knob"></div>
+      </section>
 
-    <section id="tilt-pad" class="pad panel" hidden>
-      <h2>Tilt to drive</h2>
-      <p class="muted small">Hold this area and tilt the phone. Let go to stop.</p>
-      <div id="tilt-hold" class="hold">HOLD TO DRIVE</div>
-    </section>
+      <section id="thumbs-pad" class="axis-pair" hidden>
+        <div class="axis vertical" id="thumb-throttle" aria-label="Throttle"><span class="axis-label">Throttle</span><div class="axis-knob"></div></div>
+        <div class="axis horizontal" id="thumb-steer" aria-label="Steering"><span class="axis-label">Steer</span><div class="axis-knob"></div></div>
+      </section>
+
+      <section id="tank-pad" class="axis-pair" hidden>
+        <div class="axis vertical" id="tank-left" aria-label="Left wheel"><span class="axis-label">Left</span><div class="axis-knob"></div></div>
+        <div class="axis vertical" id="tank-right" aria-label="Right wheel"><span class="axis-label">Right</span><div class="axis-knob"></div></div>
+      </section>
+
+      <section id="aim-pad" class="pad panel" hidden>
+        <h2>Aim mode</h2>
+        <p class="muted small">Drag left/right until Ollie's blue tail light faces you, then tap <b>Done</b>.</p>
+        <div class="big-num"><span>⟷</span><span id="aim-deg">0°</span></div>
+      </section>
+
+      <section id="tilt-pad" class="pad panel" hidden>
+        <h2>Tilt to drive</h2>
+        <p class="muted small">Hold this area and tilt the phone. Let go to stop.</p>
+        <div id="tilt-hold" class="hold">HOLD TO DRIVE</div>
+      </section>
+    </div>
 
     <div class="speed">
       <label for="speed">Max speed</label>
@@ -83,37 +121,121 @@
     <div class="controls">
       <label class="color-wrap" aria-label="Colour"><input id="color" type="color" value="#00ff00"></label>
       <button id="aim-btn" class="btn">◎ Aim</button>
-      <button id="boost-btn" class="btn boost">⚡ Boost</button>
+      <button id="boost-btn" class="btn boost">⚡ Hold</button>
     </div>
 
-    <button id="stop-btn" class="btn stop">STOP</button>
+    <div>
+      <div class="section-label">Tricks</div>
+      <div class="tricks" id="tricks"></div>
+    </div>
+
+    <div id="tune-panel" class="card tune" hidden>
+      <div class="tune-head"><strong>Tune tricks</strong><button id="tune-reset" class="link small">Reset</button></div>
+      <div id="tune-sliders"></div>
+    </div>
+
+    <div class="rec-row">
+      <button id="rec-btn" class="btn rec"><span class="rec-dot"></span><span id="rec-label">Record</span></button>
+      <button id="recordings-btn" class="btn">▶ Recordings</button>
+    </div>
+
+    </div>
+    <div class="col-side">
+    <details id="telemetry" class="card telemetry">
+      <summary>Telemetry &amp; navigation</summary>
+      <p id="tel-status" class="small muted">Starting data stream…</p>
+      <div class="stats">
+        <div><span class="k">Speed</span><span id="t-speed">—</span></div>
+        <div><span class="k">Distance</span><span id="t-dist">—</span></div>
+        <div><span class="k">Position X/Y</span><span id="t-odom">—</span></div>
+        <div><span class="k">Accel</span><span id="t-accel">—</span></div>
+        <div><span class="k">Yaw / Pitch / Roll</span><span id="t-ypr">—</span></div>
+        <div><span class="k">Battery</span><span id="t-batt">—</span></div>
+      </div>
+      <canvas id="spark" class="spark" aria-label="Speed, last 30 seconds"></canvas>
+      <canvas id="minimap" class="minimap" aria-label="Map of where Ollie has been"></canvas>
+      <div class="nav-buttons">
+        <button id="home-btn" class="btn">⌂ Set home</button>
+        <button id="return-btn" class="btn">↩ Return home</button>
+      </div>
+      <div class="nav-buttons">
+        <button id="draw-btn" class="btn">✎ Draw path</button>
+        <button id="path-btn" class="btn" disabled>▶ Run path</button>
+        <button id="path-clear" class="btn" disabled>Clear</button>
+      </div>
+      <label class="toggle"><input type="checkbox" id="fence-toggle"> Invisible fence
+        <input id="fence-radius" type="range" min="1" max="10" step="0.5" value="3"> <output id="fence-out">3 m</output>
+      </label>
+      <p id="nav-hint" class="small muted">Navigation needs odometer data. Set home where Ollie is now; return home and paths steer back to it.</p>
+    </details>
+    </div>
+    </div>
+
+    <div class="stop-spacer"></div>
   </main>
+
+  <!-- Always-visible STOP -->
+  <div id="stop-bar" class="stop-bar" hidden>
+    <button id="stop-btn" class="btn stop">STOP</button>
+  </div>
 
   <!-- Menu -->
   <dialog id="menu">
     <form method="dialog" class="menu">
       <label class="toggle"><input type="checkbox" id="tilt-toggle"> Tilt to drive</label>
-      <label class="toggle"><input type="checkbox" id="console-toggle"> Debug console</label>
+      <label class="toggle"><input type="checkbox" id="console-toggle"> Debug log (packets as hex) + tune panel</label>
       <div class="menu-group">
         <span class="muted small">Scripted moves</span>
         <div class="row">
-          <button value="square" data-script="square" class="btn">Square</button>
-          <button value="eight" data-script="eight" class="btn">Figure 8</button>
-          <button value="spin" data-script="spin" class="btn">Spin</button>
+          <button value="square" class="btn">Square</button>
+          <button value="eight" class="btn">Figure 8</button>
+          <button value="spin" class="btn">Spin</button>
         </div>
       </div>
-      <button value="battery" id="battery-btn" class="btn">Refresh battery</button>
+      <button value="battery" class="btn">Refresh battery</button>
       <button value="collide" id="collide-btn" class="btn" hidden>Simulate collision (demo)</button>
       <button value="drop" id="drop-btn" class="btn" hidden>Simulate drop (demo)</button>
-      <button value="sleep" id="sleep-btn" class="btn danger">Put robot to sleep</button>
+      <button value="sleep" class="btn danger">Put robot to sleep</button>
       <button value="close" class="btn">Close</button>
+    </form>
+  </dialog>
+
+  <!-- Recordings -->
+  <dialog id="recordings">
+    <div class="menu">
+      <div class="dlg-head"><strong>Recordings</strong><button id="rec-close" class="link">Done</button></div>
+      <div class="card aim-hint">
+        <span class="small">Headings are relative to Ollie's aim. <b>Aim before replaying.</b></span>
+        <button id="rec-aim" class="btn small-btn">◎ Aim now</button>
+      </div>
+      <label class="toggle"><input type="checkbox" id="loop-toggle"> Loop replay</label>
+      <label class="toggle"><input type="checkbox" id="ignore-cap-toggle"> Ignore max-speed cap</label>
+      <div id="rec-list" class="rec-list"></div>
+      <details class="import">
+        <summary>Import recording</summary>
+        <textarea id="import-text" rows="4" placeholder='Paste recording JSON here'></textarea>
+        <button id="import-btn" class="btn">Import</button>
+      </details>
+    </div>
+  </dialog>
+
+  <!-- Generic ask / confirm (prompt() and confirm() may not work in Bluefy) -->
+  <dialog id="ask">
+    <form method="dialog" class="menu">
+      <strong id="ask-title"></strong>
+      <p id="ask-msg" class="small muted"></p>
+      <input id="ask-input" type="text" autocomplete="off">
+      <div class="row two">
+        <button value="cancel" class="btn">Cancel</button>
+        <button value="ok" id="ask-ok" class="btn primary">OK</button>
+      </div>
     </form>
   </dialog>
 
   <!-- Debug console -->
   <section id="console" hidden>
     <div class="console-head">
-      <span>Debug console</span>
+      <span>Debug log <span id="bad-count" class="muted"></span></span>
       <span>
         <button id="console-copy" class="link small">Copy</button>
         <button id="console-clear" class="link small">Clear</button>

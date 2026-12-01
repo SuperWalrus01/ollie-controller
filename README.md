@@ -25,7 +25,42 @@ Web Bluetooth only runs on **https** pages, so the files must be hosted. GitHub 
 - ••• menu: tilt-to-drive (hold-to-drive dead-man switch), scripted moves, battery, debug console, sleep.
 - If Ollie disconnects a few seconds after connecting, open the debug console: each handshake step is logged.
 
-**Demo without a robot:** add `?mock` to the URL (e.g. `index.html?mock`).
+**Demo without a robot:** add `?mock` to the URL (e.g. `index.html?mock`). `?mock&nomask2` pretends the
+firmware can't stream odometer/velocity, to test the fallback.
+
+## Features
+- **Drive modes** (Beginner / Normal / Sport): speed cap, acceleration ramp, rotation rate.
+- **Layouts**: Joystick (with **Cruise**: releasing holds speed), **Two-thumb** (throttle + steering),
+  **Tank** (one thumb per wheel, raw motors).
+- **Tricks**: Spin L/R, Flip, Boost. They're declarative step lists in `tricks.js`. Turn on the debug
+  log (••• menu) to show the **tune panel** with sliders for every power and duration.
+- **Record & Replay**: records the Roll packets actually sent, plus tricks and colour changes. Replays
+  with drift-free scheduling, 500 ms keepalives, loop, speed scaled to the current cap (or ignore it),
+  and export / copy / import as JSON.
+- **Telemetry** (10 Hz data streaming): speed, distance, position, acceleration, yaw/pitch/roll,
+  battery (polled every 30 s), a 30 s speed sparkline and a live **map**.
+- **Navigation**: Set home, **Return home**, **Draw a path** on the map and run it, and an
+  **invisible fence** that stops Ollie at a set radius and only lets it drive back in.
+- **iPad**: on wide screens the controls and the map sit side by side.
+
+**Safety rules:** STOP, switching apps or locking the screen, and disconnecting all cancel any running
+trick, replay or navigation, flush queued motion writes, send Roll 0, and turn stabilization back on.
+Only one sequence runs at a time, and the joystick is greyed out while it does.
+
+## Numbers to tune on the real robot
+| What | Where | Start value |
+|---|---|---|
+| Spin power / time | tune panel, `TRICK_DEFAULTS.spin` | 200 / 1000 ms |
+| Flip forward power / time | tune panel, `TRICK_DEFAULTS.flip` | 255 / 400 ms |
+| Flip reverse power / time | tune panel, `TRICK_DEFAULTS.flip` | 255 / 250 ms |
+| Boost time | tune panel, `TRICK_DEFAULTS.boost` | 1500 ms |
+| Mode speed / acceleration / rotation rate | `DRIVE_MODES` in `drive.js` | 25/45/100 %, 0.8/2/6 per s, 0x50/0xC8/0xFF |
+| Two-thumb turn rate | `TWO_THUMB_TURN_DPS` in `drive.js` | 180 °/s |
+| Navigation arrive distance / slow-down zone / min speed | `steerTo()` in `telemetry.js` | 15 cm / 60 cm / 28 |
+| Navigation top speed | `goTo()` in `app.js` | min(cap, 60 %) |
+| Heading calibration drive | `ensureCalibrated()` in `app.js` | ≤ 30 % for up to 2.5 s |
+| Odometer jump filter | `MAX_STEP_CM` in `telemetry.js` | 150 cm |
+| Collision sensitivity | `Commands.collisionDetection()` | 0x20 / 0x20 / 0x20 / 0x20 / 0x60 |
 
 ## Run locally
 ```bash
@@ -41,4 +76,8 @@ npm test
 ## Files
 - `protocol.js`: packet building, checksum, response parser, joystick math (pure, unit-tested)
 - `ble.js`: Web Bluetooth link (handshake, serialised write queue, auto-reconnect) and `MockRobot`
-- `app.js`: drive loop (15 Hz, latest-wins), aim, tilt, scripts, safety stops, UI
+- `app.js`: drive loop (15 Hz, latest-wins), sequences, aim, tilt, record/replay, navigation, UI
+- `tricks.js`, `sequence.js`: trick step lists and the abortable runner
+- `replay.js`: recorder and drift-free replay scheduler
+- `telemetry.js`, `drive.js`: telemetry state, navigation maths, ramp / two-thumb / tank mappings
+- `draw.js`: sparkline and map canvases; `storage.js`: guarded localStorage

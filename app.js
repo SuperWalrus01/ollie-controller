@@ -1,23 +1,50 @@
-import { Commands, JoystickMath, parsePowerState, ASYNC_COLLISION } from './protocol.js';
+import {
+  Commands, JoystickMath, parsePowerState, ASYNC_COLLISION, ASYNC_DATA_STREAMING,
+  STREAM_CONFIG, STREAM_OFF, fieldOrder, parseStreamingData,
+} from './protocol.js';
 import { OllieBLE, MockRobot } from './ble.js';
+import { store } from './storage.js';
+import { sleep, runSteps, abortError } from './sequence.js';
+import { TRICKS, TUNE_SCHEMA, mergeTuning, buildTrick, trickFinalizer } from './tricks.js';
+import { Recorder, runReplay, replaySpeed, normalizeRecording } from './replay.js';
+import { Telemetry, steerTo, updateOffset, bearing, movesInward, simplifyPath, angleDiff } from './telemetry.js';
+import { DRIVE_MODES, rampSpeed, twoThumb, tankMotors } from './drive.js';
+import { drawSparkline, drawMinimap } from './draw.js';
 
 const $ = (id) => document.getElementById(id);
 const capture = (el, id) => { try { el.setPointerCapture(id); } catch { /* synthetic or already-released pointer */ } };
-const isMock = new URLSearchParams(location.search).has('mock');
-const link = isMock ? new MockRobot() : new OllieBLE();
+const params = new URLSearchParams(location.search);
+const isMock = params.has('mock');
+const link = isMock ? new MockRobot({ noMask2: params.has('nomask2') }) : new OllieBLE();
 
 const DRIVE_HZ = 15;
 const KEEPALIVE_MS = 500;
+const BATTERY_POLL_MS = 30_000;
+const SETTINGS_KEY = 'ollie.settings';
+const RECORDINGS_KEY = 'ollie.recordings';
+
+const clampNum = (v, lo, hi, dflt) => (Number.isFinite(Number(v)) && v !== null ? Math.min(hi, Math.max(lo, Number(v))) : dflt);
+const saved = store.get(SETTINGS_KEY, {}) || {};
 
 const s = {
   linkState: 'idle',
   name: null,
-  maxSpeed: Number(localStorage.getItem('maxSpeed')) || 0.35,
-  color: localStorage.getItem('color') || '#00ff00',
+  mode: DRIVE_MODES[saved.mode] ? saved.mode : 'normal',
+  maxSpeed: clampNum(saved.maxSpeed, 0.1, 1, 0.35),
+  color: /^#[0-9a-f]{6}$/i.test(saved.color ?? '') ? saved.color : '#00ff00',
+  layout: ['joystick', 'thumbs', 'tank'].includes(saved.layout) ? saved.layout : 'joystick',
+  tuning: mergeTuning(saved.tuning),
+  loopReplay: !!saved.loopReplay,
+  ignoreCap: !!saved.ignoreCap,
+  fence: { on: false, radiusM: clampNum(saved.fenceRadiusM, 1, 10, 3), tripped: false },
+
   target: null,          // {heading, speed} or null = stopped
   lastSent: null,
   lastSentAt: 0,
   lastHeading: 0,
+  headingSince: 0,       // when the current roll heading started (for heading calibration)
+  curSpeed: 0,           // last speed sent (for the acceleration ramp)
+  lastTick: 0,
   pendingColor: null,
   pendingPowerSeq: null,
   battery: null,
@@ -26,16 +53,42 @@ const s = {
   boosting: false,
   tilt: false,
   tiltHeld: false,
+  cruise: false,
+  thumbs: { throttle: 0, steer: 0, heading: 0, active: false },
+  tank: { l: 0, r: 0 },
+  lastTank: null,
+  rawActive: false,      // robot is on raw motors (stabilization off)
   collisions: 0,
-  scriptId: 0,
-  scriptRunning: false,
+
+  seq: null,             // running sequence {kind, label, ctrl, usesLoop}
+  seqProgress: null,
+
   loop: null,
+  batteryTimer: null,
   lostReason: null,
   wakeLock: null,
+
+  telemetryOpen: false,
+  telDirty: true,
+  streaming: { on: false, mask: 0, mask2: 0, fallback: false },
+  offset: null,          // odometer direction = roll heading + offset
+  path: [],
+  draft: null,
+  drawing: false,
+  mapView: null,
 };
 
+const tel = new Telemetry();
+const rec = new Recorder();
 const connected = () => s.linkState === 'connected';
-const vibrate = (ms) => navigator.vibrate?.(ms);
+const vibrate = (p) => { try { navigator.vibrate?.(p); } catch { /* not supported */ } };
+
+function saveSettings() {
+  store.set(SETTINGS_KEY, {
+    mode: s.mode, maxSpeed: s.maxSpeed, color: s.color, layout: s.layout, tuning: s.tuning,
+    loopReplay: s.loopReplay, ignoreCap: s.ignoreCap, fenceRadiusM: s.fence.radiusM,
+  });
+}
 
 // ---------- Link events ----------
 
@@ -64,11 +117,21 @@ function onConnected() {
   s.lostReason = null;
   s.lastSent = null;
   s.target = null;
+  s.curSpeed = 0;
+  s.offset = null;
+  s.rawActive = false;
+  s.lastTank = null;
+  s.streaming = { on: false, mask: 0, mask2: 0, fallback: false };
+  tel.reset();
   const [r, g, b] = hexToRgb(s.color);
   link.send(Commands.setRGB(r, g, b));
   link.send(Commands.collisionDetection());
+  link.send(Commands.setRotationRate(DRIVE_MODES[s.mode].rotationRate));
   clearInterval(s.loop);
+  s.lastTick = 0;
   s.loop = setInterval(tick, 1000 / DRIVE_HZ);
+  clearInterval(s.batteryTimer);
+  s.batteryTimer = setInterval(refreshBattery, BATTERY_POLL_MS);
   refreshBattery();
   requestWakeLock();
   vibrate(30);
@@ -76,12 +139,17 @@ function onConnected() {
 
 function onDisconnected() {
   clearInterval(s.loop);
+  clearInterval(s.batteryTimer);
   s.loop = null;
-  cancelScript();
+  abortSequence();
   s.target = null;
   s.aiming = false;
   s.boosting = false;
   s.tiltHeld = false;
+  s.cruise = false;
+  s.rawActive = false;
+  s.streaming.on = false;
+  releaseInputs();
   releaseWakeLock();
 }
 
@@ -91,8 +159,10 @@ function handleResponse(p) {
     if (p.seq === s.pendingPowerSeq) {
       s.pendingPowerSeq = null;
       const b = parsePowerState(p.data);
-      if (b) { s.battery = b; log(`Battery ${b.voltage.toFixed(2)} V (${b.percent}%)`); render(); }
+      if (b) { s.battery = b; s.telDirty = true; log(`Battery ${b.voltage.toFixed(2)} V (${b.percent}%, ${b.state})`); render(); }
     }
+  } else if (p.id === ASYNC_DATA_STREAMING) {
+    handleStream(p.data);
   } else if (p.id === ASYNC_COLLISION) {
     s.collisions++;
     vibrate(80);
@@ -101,56 +171,492 @@ function handleResponse(p) {
   }
 }
 
+// ---------- Data streaming / telemetry ----------
+
+function streamingWanted() {
+  return connected() && (s.telemetryOpen || s.fence.on || s.seq?.kind === 'nav');
+}
+
+function updateStreaming() {
+  const want = streamingWanted();
+  if (want && !s.streaming.on) {
+    const mask2 = s.streaming.fallback ? 0 : STREAM_CONFIG.mask2;
+    link.send(Commands.setDataStreaming({ ...STREAM_CONFIG, mask2 }));
+    s.streaming = { ...s.streaming, on: true, mask: STREAM_CONFIG.mask, mask2 };
+    log(`Streaming on: 10 Hz, MASK 0x${STREAM_CONFIG.mask.toString(16)}, MASK2 0x${mask2.toString(16)}`);
+  } else if (!want && s.streaming.on) {
+    if (connected()) link.send(Commands.setDataStreaming(STREAM_OFF));
+    s.streaming.on = false;
+    log('Streaming off');
+  }
+}
+
+function handleStream(data) {
+  if (!s.streaming.on) return;
+  const { mask, mask2 } = s.streaming;
+  let f = parseStreamingData(data, mask, mask2);
+  if (!f) {
+    const expected = fieldOrder(mask, mask2).length * 2 + 1;
+    if (mask2 && parseStreamingData(data, mask, 0)) {
+      log(`⚠ Streaming DLEN ${data.length + 1}, expected ${expected}: this firmware seems to ignore MASK2 (odometer/velocity). Falling back to MASK only.`);
+      s.streaming.fallback = true;
+      s.streaming.mask2 = 0;
+      link.send(Commands.setDataStreaming({ ...STREAM_CONFIG, mask2: 0 }));
+      f = parseStreamingData(data, mask, 0);
+      render();
+    } else {
+      tel.badPackets++;
+      log(`⚠ Streaming DLEN ${data.length + 1}, expected ${expected} — packet dropped`);
+      return;
+    }
+  }
+  const now = performance.now();
+  const hadNav = tel.hasOdom && tel.hasVelocity;
+  tel.ingest(f, now);
+  if (!hadNav && tel.hasOdom && tel.hasVelocity) render();   // enable navigation buttons once data arrives
+  estimateOffset(f, now);
+  fenceWatch();
+  s.telDirty = true;
+}
+
+/** Learn how roll headings map onto the odometer frame from the velocity while driving straight. */
+function estimateOffset(f, now) {
+  if (!('veloX' in f) || s.rawActive || !s.lastSent || s.lastSent.speed < 20) return;
+  if (now - s.headingSince < 400 || tel.speed < 15) return;
+  s.offset = updateOffset(s.offset, bearing(f.veloX, f.veloY) - s.lastSent.heading);
+}
+
+// ---------- Fence ----------
+
+const fenceCm = () => s.fence.radiusM * 100;
+
+function outsideFence() {
+  const rel = tel.rel;
+  return !!(s.fence.on && rel && Math.hypot(rel.x, rel.y) >= fenceCm());
+}
+
+/** Outside the fence, only commands that head back toward home are allowed. */
+function applyFence(cmd) {
+  if (cmd.speed === 0 || !outsideFence()) return cmd;
+  if (s.offset != null && movesInward(tel.rel, cmd.heading + s.offset)) return cmd;
+  return { ...cmd, speed: 0 };
+}
+
+function fenceWatch() {
+  const out = outsideFence();
+  if (out && !s.fence.tripped) {
+    s.fence.tripped = true;
+    s.cruise = false;
+    log('Fence: reached the edge — stopped');
+    vibrate([60, 40, 60]);
+    if (s.seq && s.seq.kind !== 'nav') abortSequence();
+    if (s.rawActive) stopRawMotors();
+    if (s.lastSent?.speed > 0) sendDrive({ heading: s.lastHeading, speed: 0 });
+    render();
+  } else if (out && s.lastSent?.speed > 0 && applyFence(s.lastSent).speed === 0) {
+    sendDrive({ heading: s.lastHeading, speed: 0 });
+  } else if (!out && s.fence.tripped) {
+    s.fence.tripped = false;
+    render();
+  }
+}
+
 // ---------- Drive loop ----------
 
 function tick() {
+  const now = performance.now();
+  const dt = s.lastTick ? Math.min(0.2, (now - s.lastTick) / 1000) : 1 / DRIVE_HZ;
+  s.lastTick = now;
   if (!connected()) return;
+
   if (s.pendingColor) {
     const [r, g, b] = hexToRgb(s.pendingColor);
     s.pendingColor = null;
     link.send(Commands.setRGB(r, g, b));
+    rec.add({ type: 'rgb', r, g, b }, now);
   }
-  const desired = s.target ?? { heading: s.lastHeading, speed: 0 };
-  const changed = !s.lastSent || desired.heading !== s.lastSent.heading || desired.speed !== s.lastSent.speed;
-  const stale = performance.now() - s.lastSentAt >= KEEPALIVE_MS;
-  if (changed || (desired.speed > 0 && stale)) sendNow(desired);
+
+  if (s.seq && !s.seq.usesLoop) return;               // tricks & replays drive the motors themselves
+  if (s.layout === 'tank' && !s.seq && !s.aiming && !s.tilt) { tankTick(now); return; }
+
+  let desired = s.target;
+  if (!s.seq && !s.aiming && !s.tilt && s.layout === 'thumbs' && s.thumbs.active) {
+    const r = twoThumb(s.thumbs.heading, s.thumbs.throttle, s.thumbs.steer, dt, s.maxSpeed);
+    s.thumbs.heading = r.baseHeading;
+    desired = r.cmd;
+  }
+  desired = desired ?? { heading: s.lastHeading, speed: 0 };
+  const speed = s.aiming ? 0 : rampSpeed(s.curSpeed, desired.speed, dt, DRIVE_MODES[s.mode].accel);
+  const cmd = { heading: desired.heading, speed };
+  const changed = !s.lastSent || cmd.heading !== s.lastSent.heading || cmd.speed !== s.lastSent.speed;
+  const stale = now - s.lastSentAt >= KEEPALIVE_MS;
+  if (changed || (cmd.speed > 0 && stale)) sendDrive(cmd);
 }
 
-function sendNow(cmd) {
+/** Every Roll the app sends goes through here (so it can be recorded and fenced). */
+function sendDrive(cmd, { record = true } = {}) {
   if (!connected()) return;
-  link.send(Commands.roll(cmd.speed, cmd.heading));
-  s.lastSent = { ...cmd };
+  const now = performance.now();
+  if (!Number.isFinite(cmd.speed) || !Number.isFinite(cmd.heading)) {
+    log(`⚠ Ignored invalid drive command (speed ${cmd.speed}, heading ${cmd.heading})`);
+    return;
+  }
+  const c = applyFence(cmd);
+  link.send(Commands.roll(c.speed, c.heading));
+  if (!s.lastSent || s.lastSent.speed === 0 || Math.abs(angleDiff(c.heading, s.lastSent.heading)) > 2) s.headingSince = now;
+  s.lastSent = { heading: c.heading, speed: c.speed };
+  s.lastSentAt = now;
+  s.lastHeading = c.heading;
+  s.curSpeed = c.speed;
+  if (record) rec.add({ type: 'roll', speed: c.speed, heading: c.heading }, now);
+}
+
+function sendRaw(m, { record = true } = {}) {
+  link.send({ ...Commands.rawMotors(m.lMode, m.lPower, m.rMode, m.rPower), wantsResponse: false }, { slot: 'drive' });
+  const moving = m.lPower > 0 || m.rPower > 0;
+  if (record) rec.add({ type: 'raw', ...m }, performance.now());
   s.lastSentAt = performance.now();
-  s.lastHeading = cmd.heading;
+  if (moving) { s.rawActive = true; return; }
+  // Back to normal: stabilization on and an explicit Roll 0 so it doesn't resume an old roll.
+  link.send(Commands.setStabilization(true));
+  link.send(Commands.roll(0, s.lastHeading, true));
+  s.rawActive = false;
+  s.lastSent = { heading: s.lastHeading, speed: 0 };
+  s.curSpeed = 0;
+}
+
+function stopRawMotors() {
+  sendRaw({ lMode: 0, lPower: 0, rMode: 0, rPower: 0 });
+  s.lastTank = null;
+}
+
+function tankTick(now, force = false) {
+  let m = tankMotors(s.tank.l, s.tank.r, s.maxSpeed);
+  if (s.fence.tripped && outsideFence()) m = { lMode: 0, lPower: 0, rMode: 0, rPower: 0 };  // use joystick / Return home to get back
+  const moving = m.lPower > 0 || m.rPower > 0;
+  const key = `${m.lMode},${m.lPower},${m.rMode},${m.rPower}`;
+  const changed = key !== s.lastTank;
+  if (!force && !changed && !(moving && now - s.lastSentAt >= KEEPALIVE_MS)) return;
+  s.lastTank = key;
+  if (!moving && !s.rawActive) return;
+  sendRaw(m);
 }
 
 function setJoystick(x, y) {
-  if (s.aiming) return;
-  cancelScript();
+  if (s.aiming || s.seq) return;
   s.target = JoystickMath.drive(x, y, s.maxSpeed);
 }
 
-/** Finger lifted: stop now, bypassing the rate limiter. */
+/** Finger lifted: stop now, bypassing the rate limiter (unless cruise is holding speed). */
 function releaseJoystick() {
+  if (s.cruise && s.target?.speed > 0) { log('Cruise: holding speed — tap STOP or Cruise to stop'); render(); return; }
   s.target = null;
-  sendNow({ heading: s.lastHeading, speed: 0 });
+  sendDrive({ heading: s.lastHeading, speed: 0 });
 }
 
+/** STOP always wins: cancels any trick/replay/navigation, flushes queued writes, Roll 0, stabilization on. */
 function emergencyStop() {
-  cancelScript();
+  abortSequence();
+  link.clearQueue();
+  s.cruise = false;
   s.tiltHeld = false;
   s.target = null;
-  if (s.boosting) setBoost(false);
-  sendNow({ heading: s.lastHeading, speed: 0 });
+  releaseInputs();
+  if (s.boosting) { s.boosting = false; link.send(Commands.boost(false)); }
+  sendDrive({ heading: s.lastHeading, speed: 0 });
+  if (s.rawActive) { link.send(Commands.rawMotors(0, 0, 0, 0)); s.rawActive = false; s.lastTank = null; }
+  link.send(Commands.setStabilization(true));
   vibrate(40);
   render();
 }
 
 function setBoost(on) {
-  if (s.boosting === on) return;
+  if (s.boosting === on || s.seq) return;
   s.boosting = on;
   link.send(Commands.boost(on));
   render();
+}
+
+// ---------- Sequences (tricks, replays, scripts, navigation) ----------
+
+/** Only one sequence at a time. STOP / hide / disconnect abort it through its AbortController. */
+async function runSequence(kind, label, fn, { usesLoop = false } = {}) {
+  if (s.seq || !connected() || s.aiming) return 'busy';
+  const ctrl = new AbortController();
+  s.seq = { kind, label, ctrl, usesLoop };
+  s.seqProgress = null;
+  s.target = null;
+  s.cruise = false;
+  releaseInputs();
+  log(`${label}: start`);
+  render();
+  let result = 'done';
+  try {
+    await fn(ctrl.signal);
+    if (ctrl.signal.aborted) result = 'aborted';
+  } catch (err) {
+    if (err.name === 'AbortError') result = 'aborted';
+    else { result = 'failed'; log(`${label} failed: ${err.message}`); }
+  } finally {
+    if (s.seq?.ctrl === ctrl) s.seq = null;
+    s.target = null;
+    s.seqProgress = null;
+    if (s.rawActive) stopRawMotors();
+    if (connected()) sendDrive({ heading: s.lastHeading, speed: 0 }, { record: kind !== 'replay' });
+    log(`${label}: ${result}`);
+    render();
+  }
+  return result;
+}
+
+function abortSequence() {
+  if (!s.seq) return;
+  s.seq.ctrl.abort();
+  s.seq = null;   // free the joystick immediately; the runner's finally still sends its cleanup
+}
+
+async function playTrick(id, signal) {
+  const done = await runSteps(buildTrick(id, s.tuning), {
+    send: (c) => {
+      link.send(c);
+      if (c.did === 0x02 && c.cid === 0x33) s.rawActive = c.data[0] !== 0 || c.data[2] !== 0;
+    },
+    signal,
+    finalize: trickFinalizer(id, s.lastHeading),
+  });
+  s.rawActive = false;
+  s.lastSent = { heading: s.lastHeading, speed: 0 };
+  s.curSpeed = 0;
+  return done;
+}
+
+function triggerTrick(id) {
+  if (s.seq || !connected()) return;
+  const trick = TRICKS.find((t) => t.id === id);
+  rec.add({ type: 'trick', name: id }, performance.now());
+  runSequence('trick', trick.label.replace(/^\S+\s/, ''), (signal) => playTrick(id, signal));
+}
+
+function runScript(name) {
+  const speed = Math.round(s.maxSpeed * 255);
+  runSequence('script', `Script: ${name}`, async (signal) => {
+    const leg = async (heading, ms, spd = speed) => {
+      s.target = { heading: ((heading % 360) + 360) % 360, speed: spd };
+      await sleep(ms, signal);
+    };
+    if (name === 'square') for (const h of [0, 90, 180, 270]) await leg(h, 1200);
+    if (name === 'eight') {
+      for (let i = 0; i < 36; i++) await leg(i * 10, 110);
+      for (let i = 0; i < 36; i++) await leg(-i * 10, 110);
+    }
+    if (name === 'spin') for (let i = 0; i < 24; i++) await leg(i * 15, 60, 0);
+  }, { usesLoop: true });
+}
+
+// ---------- Navigation (return home, follow path) ----------
+
+async function ensureCalibrated(signal) {
+  if (!tel.hasOdom || !tel.hasVelocity) throw new Error('no odometer/velocity data from the robot');
+  if (s.offset != null) return;
+  log('Calibrating heading: short drive forward…');
+  s.target = { heading: s.lastHeading, speed: Math.round(Math.min(s.maxSpeed, 0.3) * 255) };
+  const t0 = performance.now();
+  while (s.offset == null && performance.now() - t0 < 2500) await sleep(100, signal);
+  s.target = { heading: s.lastHeading, speed: 0 };
+  await sleep(300, signal);
+  if (s.offset == null) throw new Error('could not measure heading (did Ollie move?)');
+  log(`Heading offset ≈ ${Math.round(s.offset)}°`);
+}
+
+async function goTo(target, signal, { arriveCm = 15, timeoutMs = 20_000 } = {}) {
+  const t0 = performance.now();
+  for (;;) {
+    const rel = tel.rel;
+    const cmd = rel && steerTo(rel, target, { offset: s.offset, maxSpeed: Math.min(s.maxSpeed, 0.6), arriveCm });
+    if (rel && !cmd) { s.target = { heading: s.lastHeading, speed: 0 }; return; }
+    if (cmd) s.target = cmd;
+    if (performance.now() - t0 > timeoutMs) throw new Error('timed out — is something in the way?');
+    await sleep(100, signal);
+  }
+}
+
+function returnHome() {
+  runSequence('nav', 'Return home', async (signal) => {
+    await ensureCalibrated(signal);
+    await goTo({ x: 0, y: 0 }, signal, { arriveCm: 12 });
+    s.seqProgress = 1;
+  }, { usesLoop: true });
+}
+
+function runPath() {
+  const pts = [...s.path];
+  if (!pts.length) return;
+  runSequence('nav', 'Follow path', async (signal) => {
+    await ensureCalibrated(signal);
+    for (let i = 0; i < pts.length; i++) {
+      s.seqProgress = i / pts.length;
+      await goTo(pts[i], signal);
+    }
+    s.seqProgress = 1;
+  }, { usesLoop: true });
+}
+
+// ---------- Record & replay ----------
+
+const fmtDur = (ms) => { const t = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
+
+function loadRecordings() {
+  const list = store.get(RECORDINGS_KEY, []);
+  return Array.isArray(list) ? list.filter((r) => r && Array.isArray(r.events)) : [];
+}
+
+function saveRecordings(list) {
+  if (!store.set(RECORDINGS_KEY, list)) log('⚠ Could not save recordings — storage unavailable. Export them to keep them.');
+  renderRecordings();
+}
+
+async function toggleRecording() {
+  const now = performance.now();
+  if (!rec.active) {
+    rec.start(now, { maxSpeed: s.maxSpeed });
+    const [r, g, b] = hexToRgb(s.color);
+    rec.add({ type: 'rgb', r, g, b }, now);
+    log('Recording started');
+    render();
+    return;
+  }
+  const r = rec.stop(now);
+  render();
+  if (!r.events.some((e) => e.type !== 'rgb')) { log('Recording had no moves — discarded'); return; }
+  const name = await ask({
+    title: 'Save recording',
+    msg: `${fmtDur(r.durationMs)} · ${r.events.length} events`,
+    value: `Run ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+    okLabel: 'Save',
+  });
+  if (name == null) { log('Recording discarded'); return; }
+  const list = loadRecordings();
+  list.unshift({ name: name.trim() || 'Untitled', createdAt: new Date().toISOString(), ...r });
+  saveRecordings(list);
+  log(`Saved recording "${list[0].name}"`);
+}
+
+function playRecording(r) {
+  $('recordings').close();
+  const recordedCap = r.maxSpeed;
+  const capOpts = () => ({ recordedCap, currentCap: s.maxSpeed, ignoreCap: s.ignoreCap });
+  runSequence('replay', `Replay: ${r.name}`, async (signal) => {
+    do {
+      const result = await runReplay(r.events, {
+        signal,
+        durationMs: r.durationMs,
+        keepaliveMs: KEEPALIVE_MS,
+        onProgress: (p) => { s.seqProgress = p; },
+        onEvent: async (e) => {
+          if (e.type === 'roll') sendDrive({ heading: e.heading, speed: replaySpeed(e.speed, capOpts()) }, { record: false });
+          else if (e.type === 'rgb') link.send(Commands.setRGB(e.r, e.g, e.b));
+          else if (e.type === 'trick' && TRICKS.some((t) => t.id === e.name)) await playTrick(e.name, signal);
+          else if (e.type === 'raw') {
+            const o = capOpts();
+            sendRaw({ ...e, lPower: replaySpeed(e.lPower, o), rPower: replaySpeed(e.rPower, o) }, { record: false });
+          }
+        },
+      });
+      if (result === 'aborted') throw abortError();
+      if (s.rawActive) stopRawMotors();
+      sendDrive({ heading: s.lastHeading, speed: 0 }, { record: false });
+    } while (s.loopReplay && !signal.aborted);
+  });
+}
+
+function renderRecordings() {
+  const list = loadRecordings();
+  const box = $('rec-list');
+  box.textContent = '';
+  if (!list.length) {
+    box.innerHTML = '<p class="small muted">No recordings yet. Tap <b>Record</b>, drive, then tap it again to save.</p>';
+    return;
+  }
+  list.forEach((r, i) => {
+    const item = document.createElement('div');
+    item.className = 'rec-item';
+    const title = document.createElement('strong');
+    title.textContent = r.name;
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    meta.textContent = `${fmtDur(r.durationMs)} · ${r.events.length} events · ${new Date(r.createdAt).toLocaleDateString()}`;
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    for (const [act, label] of [['play', '▶'], ['rename', '✎'], ['export', '⤓'], ['copy', '⧉'], ['delete', '🗑']]) {
+      const b = document.createElement('button');
+      b.className = 'btn';
+      b.textContent = label;
+      b.dataset.act = act;
+      b.dataset.i = i;
+      b.setAttribute('aria-label', `${act} ${r.name}`);
+      if (act === 'play') b.disabled = !connected() || !!s.seq;
+      actions.append(b);
+    }
+    item.append(title, meta, actions);
+    box.append(item);
+  });
+}
+
+async function recordingAction(act, i) {
+  const list = loadRecordings();
+  const r = list[i];
+  if (!r) return;
+  if (act === 'play') playRecording(r);
+  if (act === 'rename') {
+    const name = await ask({ title: 'Rename recording', value: r.name, okLabel: 'Rename' });
+    if (name != null && name.trim()) { r.name = name.trim(); saveRecordings(list); }
+  }
+  if (act === 'delete') {
+    if (await ask({ title: `Delete "${r.name}"?`, msg: 'This cannot be undone.', okLabel: 'Delete' })) {
+      list.splice(i, 1);
+      saveRecordings(list);
+    }
+  }
+  if (act === 'export') {
+    const blob = new Blob([JSON.stringify(r, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${r.name.replace(/[^\w-]+/g, '_') || 'recording'}.json`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    log(`Exported "${r.name}" (if nothing downloaded in Bluefy, use ⧉ copy instead)`);
+  }
+  if (act === 'copy') {
+    const json = JSON.stringify(r);
+    try {
+      await navigator.clipboard.writeText(json);
+      log(`Copied "${r.name}" to the clipboard`);
+    } catch {
+      const box = $('import-text');
+      box.value = json;
+      box.closest('details').open = true;
+      box.select();
+      log('Clipboard blocked — JSON put in the import box; select and copy it');
+    }
+  }
+}
+
+function importRecording() {
+  const text = $('import-text').value.trim();
+  if (!text) return;
+  try {
+    const r = normalizeRecording(JSON.parse(text));
+    const list = loadRecordings();
+    list.unshift(r);
+    saveRecordings(list);
+    $('import-text').value = '';
+    log(`Imported "${r.name}" (${r.events.length} events)`);
+  } catch (err) {
+    log(`Import failed: ${err.message}`);
+    ask({ title: 'Import failed', msg: err.message, okLabel: 'OK' });
+  }
 }
 
 // ---------- Aim ----------
@@ -173,13 +679,15 @@ function rotateAim(deg) {
 }
 
 function finishAim() {
-  sendNow({ heading: s.aimHeading, speed: 0 });
+  sendDrive({ heading: s.aimHeading, speed: 0 }, { record: false });
   link.send(Commands.setHeading(0));
   link.send(Commands.setBackLED(0));
   s.aiming = false;
   s.target = null;
   s.lastHeading = 0;
   s.lastSent = { heading: 0, speed: 0 };
+  s.offset = null;            // heading frame changed: recalibrate before navigating
+  s.thumbs.heading = 0;
   log('Aim set');
   render();
 }
@@ -202,7 +710,7 @@ async function setTilt(on) {
   } else {
     window.removeEventListener('deviceorientation', onOrientation);
     s.tiltHeld = false;
-    releaseJoystick();
+    if (s.tilt) releaseJoystick();
   }
   s.tilt = on;
   render();
@@ -218,45 +726,36 @@ function onOrientation(e) {
 
 function setTiltHeld(held) {
   s.tiltHeld = held;
-  if (!held) releaseJoystick();
+  if (!held) { s.target = null; sendDrive({ heading: s.lastHeading, speed: 0 }); }
   $('tilt-hold').classList.toggle('on', held);
   $('tilt-hold').textContent = held ? 'DRIVING' : 'HOLD TO DRIVE';
 }
 
-// ---------- Scripted moves ----------
+// ---------- Settings: mode, layout, cruise ----------
 
-async function runScript(name) {
-  cancelScript();
-  const id = ++s.scriptId;
-  s.scriptRunning = true;
+function setMode(mode) {
+  s.mode = mode;
+  s.maxSpeed = DRIVE_MODES[mode].maxSpeed;
+  if (connected()) link.send(Commands.setRotationRate(DRIVE_MODES[mode].rotationRate));
+  saveSettings();
   render();
-  const speed = Math.round(s.maxSpeed * 255);
-  const alive = () => id === s.scriptId && connected();
-  const leg = async (heading, ms, spd = speed) => {
-    if (!alive()) return false;
-    s.target = { heading: ((heading % 360) + 360) % 360, speed: spd };
-    await new Promise((r) => setTimeout(r, ms));
-    return alive();
-  };
-  let ok = true;
-  if (name === 'square') for (const h of [0, 90, 180, 270]) { if (!(ok = await leg(h, 1200))) break; }
-  if (name === 'eight') {
-    for (let i = 0; i < 36 && ok; i++) ok = await leg(i * 10, 110);
-    for (let i = 0; i < 36 && ok; i++) ok = await leg(-i * 10, 110);
-  }
-  if (name === 'spin') for (let i = 0; i < 24 && ok; i++) ok = await leg(i * 15, 60, 0);
-  if (ok) {
-    s.target = null;
-    sendNow({ heading: s.lastHeading, speed: 0 });
-    s.scriptRunning = false;
-    render();
-  }
 }
 
-function cancelScript() {
-  if (!s.scriptRunning) return;
-  s.scriptId++;
-  s.scriptRunning = false;
+function setLayout(layout) {
+  if (layout === s.layout) return;
+  if (s.rawActive) stopRawMotors();
+  s.target = null;
+  s.cruise = false;
+  releaseInputs();
+  if (connected()) sendDrive({ heading: s.lastHeading, speed: 0 });
+  s.layout = layout;
+  saveSettings();
+  render();
+}
+
+function toggleCruise() {
+  s.cruise = !s.cruise;
+  if (!s.cruise) { s.target = null; sendDrive({ heading: s.lastHeading, speed: 0 }); }
   render();
 }
 
@@ -276,6 +775,31 @@ function hexToRgb(hex) {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
+// ---------- In-page ask/confirm (window.prompt/confirm may not work in Bluefy) ----------
+
+function ask({ title, msg = '', value = null, okLabel = 'OK' }) {
+  const dlg = $('ask');
+  const input = $('ask-input');
+  $('ask-title').textContent = title;
+  $('ask-msg').textContent = msg;
+  $('ask-msg').hidden = !msg;
+  input.hidden = value === null;
+  input.value = value ?? '';
+  $('ask-ok').textContent = okLabel;
+  dlg.returnValue = '';
+  return new Promise((resolve) => {
+    dlg.addEventListener('close', () => {
+      const ok = dlg.returnValue === 'ok';
+      resolve(value === null ? ok : ok ? input.value : null);
+    }, { once: true });
+    dlg.showModal();
+    if (value !== null) { input.focus(); input.select(); }
+  });
+}
+$('ask-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); $('ask').close('ok'); }
+});
+
 // ---------- Debug console ----------
 
 const consoleLog = $('console-log');
@@ -286,7 +810,7 @@ function log(msg) {
   div.textContent = `${ts} ${msg}`;
   if (msg.startsWith('→')) div.className = 'tx';
   else if (msg.startsWith('←')) div.className = 'rx';
-  else if (/fail|error|lost|missing|giving up/i.test(msg)) div.className = 'err';
+  else if (/fail|error|lost|missing|giving up|⚠/i.test(msg)) div.className = 'err';
   consoleLog.appendChild(div);
   while (consoleLog.childElementCount > 400) consoleLog.firstChild.remove();
   if (!$('console').hidden) consoleLog.scrollTop = consoleLog.scrollHeight;
@@ -295,8 +819,33 @@ function log(msg) {
 function setConsole(open) {
   $('console').hidden = !open;
   $('console-toggle').checked = open;
+  link.logPackets = open;                       // hex for every packet sent/received while open
+  $('tune-panel').hidden = !open;
   document.body.classList.toggle('console-open', open);
   if (open) consoleLog.scrollTop = consoleLog.scrollHeight;
+}
+
+// ---------- Tune panel ----------
+
+function buildTunePanel() {
+  const box = $('tune-sliders');
+  box.textContent = '';
+  for (const p of TUNE_SCHEMA) {
+    const label = document.createElement('label');
+    const name = document.createElement('span');
+    name.textContent = p.label;
+    const out = document.createElement('output');
+    out.textContent = s.tuning[p.group][p.key];
+    const input = document.createElement('input');
+    Object.assign(input, { type: 'range', min: p.min, max: p.max, step: p.step, value: s.tuning[p.group][p.key] });
+    input.addEventListener('input', () => {
+      s.tuning[p.group][p.key] = Number(input.value);
+      out.textContent = input.value;
+      saveSettings();
+    });
+    label.append(name, out, input);
+    box.append(label);
+  }
 }
 
 // ---------- Rendering ----------
@@ -313,6 +862,8 @@ function render() {
   const inDrive = connected() || (s.linkState === 'reconnecting' && s.name);
   $('connect-screen').hidden = !!inDrive;
   $('drive-screen').hidden = !inDrive;
+  $('stop-bar').hidden = !inDrive;
+  document.body.classList.toggle('driving', !!inDrive);
 
   // Connect screen
   const busy = ['connecting', 'handshaking', 'reconnecting'].includes(s.linkState);
@@ -326,28 +877,112 @@ function render() {
   $('lost-msg').hidden = !s.lostReason;
   $('lost-msg').textContent = s.lostReason ? `⚠︎ Lost connection: ${s.lostReason}` : '';
 
-  // Drive screen
+  // Info
   $('robot-name').textContent = s.name ?? 'Ollie';
   $('reconnecting').hidden = s.linkState !== 'reconnecting';
   const b = s.battery;
   $('battery').textContent = b ? `${b.state === 'charging' ? '⚡' : '🔋'} ${b.percent}%  ·  ${b.voltage.toFixed(2)} V` : '🔋 —';
   $('battery').className = b && (b.state === 'low' || b.state === 'critical') ? 'warn' : 'muted';
+  const low = b && (b.state === 'low' || b.state === 'critical');
+  $('battery-warn').hidden = !low;
+  $('battery-warn').textContent = low ? `⚠ Battery ${b.state} (${b.voltage.toFixed(2)} V) — charge Ollie soon.` : '';
+  $('fence-warn').hidden = !s.fence.tripped;
   $('collisions').hidden = !s.collisions;
   $('collisions').textContent = `💥 ${s.collisions}`;
-  $('script-badge').hidden = !s.scriptRunning;
+  $('cruise-badge').hidden = !(s.cruise && s.target?.speed > 0);
 
-  $('joy-pad').hidden = s.aiming || s.tilt;
+  // Sequence bar
+  $('seq-bar').hidden = !s.seq;
+  if (s.seq) $('seq-label').textContent = s.seq.label;
+
+  // Mode / layout
+  for (const btn of $('mode-seg').children) btn.classList.toggle('on', btn.dataset.mode === s.mode);
+  for (const btn of $('layout-seg').children) btn.classList.toggle('on', btn.dataset.layout === s.layout);
+  const cruiseUsable = s.layout === 'joystick' && !s.tilt;
+  $('cruise-btn').disabled = !cruiseUsable;
+  $('cruise-btn').classList.toggle('on', s.cruise);
+  $('cruise-btn').setAttribute('aria-pressed', String(s.cruise));
+
+  const free = !s.aiming && !s.tilt;
+  $('joy-pad').hidden = !(free && s.layout === 'joystick');
+  $('thumbs-pad').hidden = !(free && s.layout === 'thumbs');
+  $('tank-pad').hidden = !(free && s.layout === 'tank');
   $('aim-pad').hidden = !s.aiming;
   $('tilt-pad').hidden = s.aiming || !s.tilt;
+  $('drive-area').classList.toggle('disabled-area', !!s.seq);
+
   $('aim-deg').textContent = `${s.aimHeading}°`;
   $('aim-btn').textContent = s.aiming ? '✓ Done' : '◎ Aim';
   $('aim-btn').classList.toggle('aiming', s.aiming);
+  $('aim-btn').disabled = !!s.seq;
   $('boost-btn').classList.toggle('on', s.boosting);
-  $('boost-btn').disabled = s.aiming;
+  $('boost-btn').disabled = s.aiming || !!s.seq;
   $('speed').value = Math.round(s.maxSpeed * 100);
   $('speed-out').textContent = `${Math.round(s.maxSpeed * 100)}%`;
   $('color').value = s.color;
+
+  for (const btn of $('tricks').children) btn.disabled = !!s.seq || s.aiming || !connected();
+  $('rec-btn').classList.toggle('on', rec.active);
+  if (!rec.active) $('rec-label').textContent = 'Record';
+  $('recordings-btn').disabled = !!s.seq;
+
+  // Telemetry / nav controls
+  const navReady = connected() && tel.hasOdom && tel.hasVelocity && !s.streaming.fallback;
+  $('return-btn').disabled = !navReady || !!s.seq;
+  $('home-btn').disabled = !tel.hasOdom || !!s.seq;
+  $('draw-btn').disabled = !navReady || !!s.seq;
+  $('draw-btn').textContent = s.drawing ? '✕ Cancel' : '✎ Draw path';
+  $('draw-btn').classList.toggle('on', s.drawing);
+  $('path-btn').disabled = !navReady || !s.path.length || !!s.seq;
+  $('path-clear').disabled = !s.path.length || !!s.seq;
+  $('fence-toggle').checked = s.fence.on;
+  $('fence-radius').value = s.fence.radiusM;
+  $('fence-out').textContent = `${s.fence.radiusM} m`;
+  $('loop-toggle').checked = s.loopReplay;
+  $('ignore-cap-toggle').checked = s.ignoreCap;
+
+  updateStreaming();
+  s.telDirty = true;
 }
+
+function renderTelemetry() {
+  const f = tel.fields;
+  const rel = tel.rel;
+  let status;
+  if (!connected()) status = 'Not connected.';
+  else if (!tel.packets) status = 'Waiting for data…';
+  else if (s.streaming.fallback) status = "Orientation only: this firmware doesn't stream odometer/velocity (MASK2), so navigation is off.";
+  else status = `10 Hz · ${tel.packets} packets · ${tel.badPackets} bad`;
+  $('tel-status').textContent = status;
+  $('t-speed').textContent = tel.hasVelocity ? `${tel.speed.toFixed(0)} cm/s` : '—';
+  $('t-dist').textContent = tel.hasOdom ? `${(tel.distanceCm / 100).toFixed(2)} m` : '—';
+  $('t-odom').textContent = rel ? `${Math.round(rel.x)} / ${Math.round(rel.y)} cm` : '—';
+  $('t-accel').textContent = 'accelOne' in f ? `${tel.accelG.toFixed(2)} g` : '—';
+  $('t-ypr').textContent = 'yaw' in f ? `${f.yaw}° / ${f.pitch}° / ${f.roll}°` : '—';
+  const b = s.battery;
+  $('t-batt').textContent = b ? `${b.state} · ${b.voltage.toFixed(2)} V` : '—';
+  $('t-batt').className = b && (b.state === 'low' || b.state === 'critical') ? 'warn' : '';
+  drawSparkline($('spark'), tel.spark, performance.now());
+  s.mapView = drawMinimap($('minimap'), {
+    trail: tel.trail, rel, home: tel.home,
+    fenceCm: s.fence.on ? fenceCm() : 0,
+    path: s.path, draft: s.draft ?? [],
+    view: s.drawing ? s.mapView : null,
+  });
+}
+
+// UI refresh at most ~10 fps, decoupled from packet arrival.
+let lastUi = 0;
+function uiFrame(ts) {
+  requestAnimationFrame(uiFrame);
+  if (ts - lastUi < 100) return;
+  lastUi = ts;
+  if (rec.active) $('rec-label').textContent = `Stop ${fmtDur(rec.elapsed(performance.now()))}`;
+  if (s.seq) $('seq-progress').style.width = `${Math.round((s.seqProgress ?? 0) * 100)}%`;
+  if (!$('console').hidden) $('bad-count').textContent = `· bad bytes ${link.badBytes} · bad stream ${tel.badPackets}`;
+  if (s.telemetryOpen && s.telDirty) { s.telDirty = false; renderTelemetry(); }
+}
+requestAnimationFrame(uiFrame);
 
 // ---------- UI wiring ----------
 
@@ -362,11 +997,12 @@ $('connect-btn').addEventListener('click', async () => {
 $('reconnect-btn').addEventListener('click', async () => {
   try { await link.reconnect(); } catch (err) { log(`Reconnect error: ${err.message}`); render(); }
 });
-$('disconnect-btn').addEventListener('click', () => {
-  if (!confirm(`Disconnect from ${s.name ?? 'Ollie'}?`)) return;
+$('disconnect-btn').addEventListener('click', async () => {
+  if (!(await ask({ title: `Disconnect from ${s.name ?? 'Ollie'}?`, okLabel: 'Disconnect' }))) return;
   emergencyStop();
   if (s.tilt) setTilt(false);
-  link.disconnect();
+  if (s.streaming.on) { link.send(Commands.setDataStreaming(STREAM_OFF)); s.streaming.on = false; }
+  setTimeout(() => link.disconnect(), 150);
 });
 
 // Joystick
@@ -376,6 +1012,7 @@ let joyPointer = null;
 function moveKnob(e) {
   const r = pad.getBoundingClientRect();
   const radius = (r.width - knob.offsetWidth) / 2;
+  if (!(radius > 0)) return;
   let dx = e.clientX - (r.left + r.width / 2);
   let dy = e.clientY - (r.top + r.height / 2);
   const d = Math.hypot(dx, dy);
@@ -384,7 +1021,7 @@ function moveKnob(e) {
   setJoystick(dx / radius, -dy / radius);
 }
 pad.addEventListener('pointerdown', (e) => {
-  if (joyPointer !== null) return;
+  if (joyPointer !== null || s.seq) return;
   joyPointer = e.pointerId;
   capture(pad, e.pointerId);
   pad.classList.add('active');
@@ -399,6 +1036,66 @@ const endJoy = (e) => {
   releaseJoystick();
 };
 for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) pad.addEventListener(ev, endJoy);
+
+/** One-axis thumb pad (two-thumb + tank layouts). Reports −1…1 (+ = up / right). */
+function makeAxis(el, axis, onChange, onEnd) {
+  const k = el.querySelector('.axis-knob');
+  let pid = null;
+  const move = (e) => {
+    const r = el.getBoundingClientRect();
+    const half = (axis === 'y' ? r.height : r.width) / 2 - 34;
+    if (!(half > 0)) return;
+    let d = axis === 'y' ? e.clientY - (r.top + r.height / 2) : e.clientX - (r.left + r.width / 2);
+    d = Math.max(-half, Math.min(half, d));
+    k.style.transform = axis === 'y' ? `translateY(${d}px)` : `translateX(${d}px)`;
+    onChange(axis === 'y' ? -d / half : d / half);
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (pid !== null || s.seq) return;
+    pid = e.pointerId;
+    capture(el, pid);
+    el.classList.add('active');
+    move(e);
+  });
+  el.addEventListener('pointermove', (e) => { if (e.pointerId === pid) move(e); });
+  const end = (e) => {
+    if (e.pointerId !== pid) return;
+    pid = null;
+    el.classList.remove('active');
+    k.style.transform = '';
+    onEnd();
+  };
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(ev, end);
+  return { reset() { pid = null; el.classList.remove('active'); k.style.transform = ''; } };
+}
+
+const startThumbs = () => { if (!s.thumbs.active) { s.thumbs.active = true; s.thumbs.heading = s.lastHeading; } };
+const endThumbs = () => {
+  if (Math.abs(s.thumbs.throttle) > 0 || Math.abs(s.thumbs.steer) > 0) return;
+  s.thumbs.active = false;
+  sendDrive({ heading: s.lastHeading, speed: 0 });
+};
+const axes = [
+  makeAxis($('thumb-throttle'), 'y', (v) => { startThumbs(); s.thumbs.throttle = v; },
+    () => { s.thumbs.throttle = 0; sendDrive({ heading: s.lastHeading, speed: 0 }); endThumbs(); }),
+  makeAxis($('thumb-steer'), 'x', (v) => { startThumbs(); s.thumbs.steer = v; },
+    () => { s.thumbs.steer = 0; endThumbs(); }),
+  makeAxis($('tank-left'), 'y', (v) => { s.tank.l = v; }, () => { s.tank.l = 0; tankTick(performance.now(), true); }),
+  makeAxis($('tank-right'), 'y', (v) => { s.tank.r = v; }, () => { s.tank.r = 0; tankTick(performance.now(), true); }),
+];
+
+/** Reset every touch control to neutral (used by STOP and when a sequence starts). */
+function releaseInputs() {
+  joyPointer = null;
+  pad.classList.remove('active');
+  knob.style.transform = '';
+  axes.forEach((a) => a.reset());
+  s.thumbs.active = false;
+  s.thumbs.throttle = 0;
+  s.thumbs.steer = 0;
+  s.tank.l = 0;
+  s.tank.r = 0;
+}
 
 // Aim drag
 const aimPad = $('aim-pad');
@@ -417,7 +1114,7 @@ const hold = $('tilt-hold');
 hold.addEventListener('pointerdown', (e) => { capture(hold, e.pointerId); setTiltHeld(true); });
 for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) hold.addEventListener(ev, () => setTiltHeld(false));
 
-// Boost (press and hold)
+// Hold-to-boost
 const boost = $('boost-btn');
 boost.addEventListener('pointerdown', (e) => { capture(boost, e.pointerId); setBoost(true); });
 for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) boost.addEventListener(ev, () => setBoost(false));
@@ -425,15 +1122,96 @@ boost.addEventListener('contextmenu', (e) => e.preventDefault());
 
 $('speed').addEventListener('input', (e) => {
   s.maxSpeed = Number(e.target.value) / 100;
-  localStorage.setItem('maxSpeed', s.maxSpeed);
   $('speed-out').textContent = `${e.target.value}%`;
+  saveSettings();
 });
 $('color').addEventListener('input', (e) => {
   s.color = e.target.value;
   s.pendingColor = s.color;   // sent on the next loop tick, so dragging doesn't flood BLE
-  localStorage.setItem('color', s.color);
+  saveSettings();
 });
 $('stop-btn').addEventListener('pointerdown', emergencyStop);
+
+$('mode-seg').addEventListener('click', (e) => { const m = e.target.dataset?.mode; if (m) setMode(m); });
+$('layout-seg').addEventListener('click', (e) => { const l = e.target.dataset?.layout; if (l) setLayout(l); });
+$('cruise-btn').addEventListener('click', toggleCruise);
+
+// Tricks
+for (const t of TRICKS) {
+  const b = document.createElement('button');
+  b.className = 'btn';
+  b.textContent = t.label;
+  b.dataset.trick = t.id;
+  b.addEventListener('click', () => triggerTrick(t.id));
+  $('tricks').append(b);
+}
+buildTunePanel();
+$('tune-reset').addEventListener('click', () => { s.tuning = mergeTuning({}); saveSettings(); buildTunePanel(); });
+
+// Record & replay
+$('rec-btn').addEventListener('click', toggleRecording);
+$('recordings-btn').addEventListener('click', () => { renderRecordings(); $('recordings').showModal(); });
+$('rec-close').addEventListener('click', () => $('recordings').close());
+$('rec-list').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-act]');
+  if (b) recordingAction(b.dataset.act, Number(b.dataset.i));
+});
+$('rec-aim').addEventListener('click', () => { $('recordings').close(); if (connected() && !s.aiming) beginAim(); });
+$('loop-toggle').addEventListener('change', (e) => { s.loopReplay = e.target.checked; saveSettings(); });
+$('ignore-cap-toggle').addEventListener('change', (e) => { s.ignoreCap = e.target.checked; saveSettings(); });
+$('import-btn').addEventListener('click', importRecording);
+
+// Telemetry & navigation
+$('telemetry').addEventListener('toggle', () => { s.telemetryOpen = $('telemetry').open; render(); });
+$('home-btn').addEventListener('click', () => { tel.setHome(); s.path = []; log('Home set here'); render(); });
+$('return-btn').addEventListener('click', returnHome);
+$('path-btn').addEventListener('click', runPath);
+$('path-clear').addEventListener('click', () => { s.path = []; render(); });
+$('draw-btn').addEventListener('click', () => {
+  s.drawing = !s.drawing;
+  s.draft = null;
+  $('minimap').classList.toggle('drawing', s.drawing);
+  render();
+});
+$('fence-toggle').addEventListener('change', (e) => {
+  s.fence.on = e.target.checked;
+  s.fence.tripped = false;
+  log(s.fence.on ? `Fence on: ${s.fence.radiusM} m around home` : 'Fence off');
+  render();
+});
+$('fence-radius').addEventListener('input', (e) => {
+  s.fence.radiusM = Number(e.target.value);
+  $('fence-out').textContent = `${s.fence.radiusM} m`;
+  s.telDirty = true;
+  saveSettings();
+});
+
+const map = $('minimap');
+const mapPoint = (e) => {
+  const r = map.getBoundingClientRect();
+  const v = s.mapView;
+  return { x: (e.clientX - r.left - v.cx) / v.scale, y: -(e.clientY - r.top - v.cy) / v.scale };
+};
+map.addEventListener('pointerdown', (e) => {
+  if (!s.drawing || !s.mapView) return;
+  capture(map, e.pointerId);
+  s.draft = [mapPoint(e)];
+  s.telDirty = true;
+});
+map.addEventListener('pointermove', (e) => {
+  if (!s.drawing || !s.draft) return;
+  s.draft.push(mapPoint(e));
+  s.telDirty = true;
+});
+map.addEventListener('pointerup', () => {
+  if (!s.drawing || !s.draft) return;
+  s.path = simplifyPath(s.draft, 20);
+  s.draft = null;
+  s.drawing = false;
+  map.classList.remove('drawing');
+  log(`Path drawn: ${s.path.length} waypoints`);
+  render();
+});
 
 // Menu
 const menu = $('menu');
@@ -442,7 +1220,7 @@ $('tilt-toggle').addEventListener('change', (e) => setTilt(e.target.checked));
 $('console-toggle').addEventListener('change', (e) => setConsole(e.target.checked));
 menu.addEventListener('close', () => {
   const v = menu.returnValue;
-  if (['square', 'eight', 'spin'].includes(v)) runScript(v);
+  if (v === 'square' || v === 'eight' || v === 'spin') runScript(v);
   if (v === 'battery') refreshBattery();
   if (v === 'collide') link.simulateCollision?.();
   if (v === 'drop') link.simulateDrop?.();
@@ -461,7 +1239,7 @@ $('console-copy').addEventListener('click', async () => {
   catch { log('Copy failed'); }
 });
 
-// Safety: stop whenever the page isn't visible.
+// Safety: stop everything whenever the page isn't visible.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     if (s.tilt) setTilt(false);
@@ -474,8 +1252,12 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', () => emergencyStop());
 
 // Init
+// On wide screens (iPad) the map sits beside the controls, so open the telemetry panel by default.
+const wide = window.matchMedia('(min-width: 760px)');
+if (wide.matches) { $('telemetry').open = true; s.telemetryOpen = true; }
+wide.addEventListener?.('change', () => { s.telDirty = true; });
 $('no-bt').hidden = link.constructor.supported;
 $('mock-note').hidden = !isMock;
-if (isMock) log('Demo mode: MockRobot');
+if (isMock) log(`Demo mode: MockRobot${params.has('nomask2') ? ' (no MASK2)' : ''}`);
 else if (!OllieBLE.supported) log('Web Bluetooth not available in this browser');
 render();
