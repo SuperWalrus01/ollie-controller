@@ -259,3 +259,105 @@ body.driving .screen { padding-bottom: calc(110px + env(safe-area-inset-bottom))
   .axis-pair { height: 330px; }
   .telemetry .minimap { height: min(48vh, 520px); }
 }
+
+/* ---------- Drawer + rail (only become a drawer / rail on phone landscape) ---------- */
+#drawer { display: contents; }
+.drawer-head { display: none; }
+.d-top { order: -1; }            /* portrait/iPad: mode + layout rows stay above the joystick */
+.rail, .drawer-scrim { display: none; }
+.nav-row { display: flex; flex-direction: column; gap: 10px; }
+
+/* Short button labels only on phone landscape */
+.short { display: none; }
+
+/* ---------- Phone landscape: joystick | map | rail ---------- */
+@media (orientation: landscape) and (max-height: 500px) {
+  :root { --rail-w: 88px; --rail-total: calc(var(--rail-w) + env(safe-area-inset-right)); --pad-h: calc(100vh - 20px); }
+  @supports (height: 100dvh) { :root { --pad-h: calc(100dvh - 20px); } }
+
+  body.driving { --stop-h: 0px; overflow: hidden; }
+  body.driving .stop-bar { display: none !important; }
+  body.driving .rail {
+    display: flex; flex-direction: column; gap: 8px;
+    position: fixed; top: 0; bottom: 0; right: 0; z-index: 30;
+    width: var(--rail-total);
+    padding: 10px calc(8px + env(safe-area-inset-right)) 10px 8px;
+    background: var(--bg); border-left: 1px solid var(--line);
+  }
+  .rail-btn { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 2px; font-size: 18px; }
+  .rail-btn span:not(.rec-dot) { font-size: 11px; }
+  .rail-btn.on { background: var(--accent); color: #fff; }
+  .rail-btn.rec.on { background: rgba(255,59,48,.25); }
+  .rail-stop { flex: 1; min-height: 90px; font-size: 19px; letter-spacing: 1px; padding: 0; border-radius: 14px; }
+
+  #drive-screen {
+    max-width: none; height: 100vh; overflow: hidden; gap: 0;
+    padding: 10px calc(var(--rail-total) + 10px) 10px calc(10px + env(safe-area-inset-left));
+  }
+  @supports (height: 100dvh) { #drive-screen { height: 100dvh; } }
+  #drive-screen .topbar, #drive-screen .infobar { display: none; }
+
+  /* Status banners float over the map instead of taking rows */
+  #battery-warn, #fence-warn, #seq-bar {
+    position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: 25;
+    width: min(46vw, 380px); background: var(--card); box-shadow: 0 6px 20px rgba(0,0,0,.5);
+  }
+  #fence-warn { top: 64px; }
+
+  .drive-cols { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; height: 100%; min-height: 0; }
+  .col-controls { height: 100%; justify-content: center; }
+  #drive-area { display: flex; align-items: center; justify-content: center; height: 100%; }
+  .pad { width: min(var(--pad-h), 46vw); max-width: none; margin: 0; }
+  .knob { width: 72px; height: 72px; margin: -36px 0 0 -36px; }
+  .panel { aspect-ratio: auto; width: min(46vw, 320px); height: var(--pad-h); min-height: 0; gap: 6px; padding: 12px; }
+  .panel h2 { font-size: 16px; }
+  .hold { min-height: 0; }
+  .axis-pair { height: var(--pad-h); width: min(46vw, 250px); }
+  .axis-knob { width: 64px; height: 64px; margin: -32px 0 0 -32px; }
+
+  /* Two-thumb: throttle on the left, steering on the right next to the rail, map between */
+  body.layout-thumbs #thumbs-pad { display: block; width: 110px; }
+  body.layout-thumbs #thumb-throttle { height: 100%; }
+  body.layout-thumbs #thumb-steer {
+    position: fixed; z-index: 5; top: 50%; transform: translateY(-50%);
+    right: calc(var(--rail-total) + 10px); width: min(30vw, 240px); height: 150px;
+  }
+  body.layout-thumbs .col-side { margin-right: calc(min(30vw, 240px) + 10px); }
+
+  /* Map column fills the height */
+  .col-side { position: static; height: 100%; min-height: 0; }
+  /* <details> can't be a reliable flex container, so the map gets an explicit height:
+     full height − padding − stats row − buttons row − fence row − gaps */
+  .telemetry { display: block; height: 100%; padding: 8px; overflow: hidden; }
+  .telemetry > * + * { margin-top: 6px; }
+  .telemetry summary, #tel-status, .spark, #nav-hint, .stat-extra { display: none !important; }
+  .stats { grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .stats div { padding: 4px 8px; font-size: 13px; }
+  .stats .k { font-size: 10px; }
+  .telemetry .minimap { aspect-ratio: auto; height: calc(var(--pad-h) - 136px); min-height: 120px; }
+  .long { display: none; }
+  .short { display: inline; }
+  .stats div span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .nav-row { flex-direction: row; gap: 6px; }
+  .nav-row .nav-buttons { display: flex; gap: 6px; flex: 1; }
+  .nav-row .nav-buttons:first-child { flex: 0.8; }
+  .nav-row .btn { flex: 1; padding: 7px 4px; font-size: 12px; white-space: nowrap; }
+  .telemetry .toggle { padding: 0; font-size: 13px; }
+
+  /* Everything else lives in a slide-out drawer next to the rail */
+  #drawer {
+    display: flex; flex-direction: column; gap: 10px;
+    position: fixed; top: 0; bottom: 0; right: var(--rail-total); z-index: 28;
+    width: min(380px, 60vw); padding: 10px 12px 16px; overflow-y: auto;
+    background: var(--card); border-left: 1px solid var(--line); box-shadow: -10px 0 30px rgba(0,0,0,.5);
+    transform: translateX(calc(100% + var(--rail-total) + 20px)); transition: transform .2s ease-out;
+  }
+  body.drawer-open #drawer { transform: none; }
+  .drawer-head { display: flex; align-items: center; gap: 12px; }
+  .drawer-head strong { margin-right: auto; }
+  .d-top { order: 0; }
+  #drawer .btn { background: #22262d; }
+  body.drawer-open .drawer-scrim { display: block; position: fixed; inset: 0; z-index: 27; background: rgba(0,0,0,.35); }
+
+  #console { left: auto; right: var(--rail-total); bottom: 0; width: min(440px, 52vw); height: 46vh; }
+}

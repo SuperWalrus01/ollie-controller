@@ -42,6 +42,7 @@ firmware can't stream odometer/velocity, to test the fallback.
 - **Navigation**: Set home, **Return home**, **Draw a path** on the map and run it, and an
   **invisible fence** that stops Ollie at a set radius and only lets it drive back in.
 - **iPad**: on wide screens the controls and the map sit side by side.
+- **iPhone landscape**: joystick (or throttle) on the left, map in the middle, a rail with STOP, Aim and Record on the right; everything else is in the ☰ drawer.
 
 **Safety rules:** STOP, switching apps or locking the screen, and disconnecting all cancel any running
 trick, replay or navigation, flush queued motion writes, send Roll 0, and turn stabilization back on.

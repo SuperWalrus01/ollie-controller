@@ -864,6 +864,7 @@ function render() {
   $('drive-screen').hidden = !inDrive;
   $('stop-bar').hidden = !inDrive;
   document.body.classList.toggle('driving', !!inDrive);
+  for (const l of ['joystick', 'thumbs', 'tank']) document.body.classList.toggle(`layout-${l}`, s.layout === l);
 
   // Connect screen
   const busy = ['connecting', 'handshaking', 'reconnecting'].includes(s.linkState);
@@ -879,10 +880,12 @@ function render() {
 
   // Info
   $('robot-name').textContent = s.name ?? 'Ollie';
+  $('drawer-name').textContent = s.name ?? 'Ollie';
   $('reconnecting').hidden = s.linkState !== 'reconnecting';
   const b = s.battery;
   $('battery').textContent = b ? `${b.state === 'charging' ? '⚡' : '🔋'} ${b.percent}%  ·  ${b.voltage.toFixed(2)} V` : '🔋 —';
   $('battery').className = b && (b.state === 'low' || b.state === 'critical') ? 'warn' : 'muted';
+  $('drawer-batt').textContent = b ? `🔋 ${b.percent}%` : '';
   const low = b && (b.state === 'low' || b.state === 'critical');
   $('battery-warn').hidden = !low;
   $('battery-warn').textContent = low ? `⚠ Battery ${b.state} (${b.voltage.toFixed(2)} V) — charge Ollie soon.` : '';
@@ -924,6 +927,11 @@ function render() {
   for (const btn of $('tricks').children) btn.disabled = !!s.seq || s.aiming || !connected();
   $('rec-btn').classList.toggle('on', rec.active);
   if (!rec.active) $('rec-label').textContent = 'Record';
+  $('rail-rec').classList.toggle('on', rec.active);
+  if (!rec.active) $('rail-rec-label').textContent = 'Rec';
+  $('rail-aim').disabled = !!s.seq;
+  $('rail-aim').classList.toggle('on', s.aiming);
+  $('rail-aim').lastChild.textContent = s.aiming ? 'Done' : 'Aim';
   $('recordings-btn').disabled = !!s.seq;
 
   // Telemetry / nav controls
@@ -931,7 +939,7 @@ function render() {
   $('return-btn').disabled = !navReady || !!s.seq;
   $('home-btn').disabled = !tel.hasOdom || !!s.seq;
   $('draw-btn').disabled = !navReady || !!s.seq;
-  $('draw-btn').textContent = s.drawing ? '✕ Cancel' : '✎ Draw path';
+  $('draw-btn').innerHTML = s.drawing ? '✕ Cancel' : '✎ <span class="long">Draw path</span><span class="short">Draw</span>';
   $('draw-btn').classList.toggle('on', s.drawing);
   $('path-btn').disabled = !navReady || !s.path.length || !!s.seq;
   $('path-clear').disabled = !s.path.length || !!s.seq;
@@ -977,7 +985,11 @@ function uiFrame(ts) {
   requestAnimationFrame(uiFrame);
   if (ts - lastUi < 100) return;
   lastUi = ts;
-  if (rec.active) $('rec-label').textContent = `Stop ${fmtDur(rec.elapsed(performance.now()))}`;
+  if (rec.active) {
+    const t = fmtDur(rec.elapsed(performance.now()));
+    $('rec-label').textContent = `Stop ${t}`;
+    $('rail-rec-label').textContent = t;
+  }
   if (s.seq) $('seq-progress').style.width = `${Math.round((s.seqProgress ?? 0) * 100)}%`;
   if (!$('console').hidden) $('bad-count').textContent = `· bad bytes ${link.badBytes} · bad stream ${tel.badPackets}`;
   if (s.telemetryOpen && s.telDirty) { s.telDirty = false; renderTelemetry(); }
@@ -1250,6 +1262,28 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 window.addEventListener('pagehide', () => emergencyStop());
+
+// Phone landscape: rail + drawer
+const setDrawer = (open) => document.body.classList.toggle('drawer-open', open);
+$('rail-more').addEventListener('click', () => setDrawer(!document.body.classList.contains('drawer-open')));
+$('drawer-close').addEventListener('click', () => setDrawer(false));
+$('drawer-scrim').addEventListener('click', () => setDrawer(false));
+$('drawer-menu').addEventListener('click', () => menu.showModal());
+$('drawer-disconnect').addEventListener('click', () => { setDrawer(false); $('disconnect-btn').click(); });
+$('rail-aim').addEventListener('click', () => { setDrawer(false); $('aim-btn').click(); });
+$('rail-rec').addEventListener('click', toggleRecording);
+$('rail-stop').addEventListener('pointerdown', () => { setDrawer(false); emergencyStop(); });
+$('aim-btn').addEventListener('click', () => setDrawer(false));
+
+// In phone landscape the map is the middle column, so keep telemetry open there.
+const phoneLandscape = window.matchMedia('(orientation: landscape) and (max-height: 500px)');
+const onScreenOrientation = () => {
+  setDrawer(false);
+  if (phoneLandscape.matches && !$('telemetry').open) $('telemetry').open = true;   // fires 'toggle' → streaming on
+  s.telDirty = true;
+};
+phoneLandscape.addEventListener?.('change', onScreenOrientation);
+if (phoneLandscape.matches) { $('telemetry').open = true; s.telemetryOpen = true; }
 
 // Init
 // On wide screens (iPad) the map sits beside the controls, so open the telemetry panel by default.

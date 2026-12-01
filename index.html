@@ -66,22 +66,6 @@
 
     <div class="drive-cols">
     <div class="col-controls">
-    <div class="seg-row">
-      <div class="seg" id="mode-seg" role="group" aria-label="Drive mode">
-        <button data-mode="beginner">Beginner</button>
-        <button data-mode="normal">Normal</button>
-        <button data-mode="sport">Sport</button>
-      </div>
-    </div>
-    <div class="seg-row">
-      <div class="seg" id="layout-seg" role="group" aria-label="Controls">
-        <button data-layout="joystick">Joystick</button>
-        <button data-layout="thumbs">Two-thumb</button>
-        <button data-layout="tank">Tank</button>
-      </div>
-      <button id="cruise-btn" class="chip" aria-pressed="false">Cruise</button>
-    </div>
-
     <div id="drive-area">
       <section id="joy-pad" class="pad joystick" aria-label="Drive joystick">
         <div class="ring"></div>
@@ -112,6 +96,30 @@
       </section>
     </div>
 
+    <div id="drawer" class="drawer">
+      <div class="drawer-head">
+        <strong id="drawer-name">Ollie</strong>
+        <span id="drawer-batt" class="muted small"></span>
+        <button id="drawer-menu" class="link icon" aria-label="More">•••</button>
+        <button id="drawer-disconnect" class="link">Disconnect</button>
+        <button id="drawer-close" class="link" aria-label="Close controls">✕</button>
+      </div>
+    <div class="seg-row d-top">
+      <div class="seg" id="mode-seg" role="group" aria-label="Drive mode">
+        <button data-mode="beginner">Beginner</button>
+        <button data-mode="normal">Normal</button>
+        <button data-mode="sport">Sport</button>
+      </div>
+    </div>
+    <div class="seg-row d-top">
+      <div class="seg" id="layout-seg" role="group" aria-label="Controls">
+        <button data-layout="joystick">Joystick</button>
+        <button data-layout="thumbs">Two-thumb</button>
+        <button data-layout="tank">Tank</button>
+      </div>
+      <button id="cruise-btn" class="chip" aria-pressed="false">Cruise</button>
+    </div>
+
     <div class="speed">
       <label for="speed">Max speed</label>
       <output id="speed-out">35%</output>
@@ -140,6 +148,7 @@
     </div>
 
     </div>
+    </div>
     <div class="col-side">
     <details id="telemetry" class="card telemetry">
       <summary>Telemetry &amp; navigation</summary>
@@ -148,20 +157,22 @@
         <div><span class="k">Speed</span><span id="t-speed">—</span></div>
         <div><span class="k">Distance</span><span id="t-dist">—</span></div>
         <div><span class="k">Position X/Y</span><span id="t-odom">—</span></div>
-        <div><span class="k">Accel</span><span id="t-accel">—</span></div>
-        <div><span class="k">Yaw / Pitch / Roll</span><span id="t-ypr">—</span></div>
+        <div class="stat-extra"><span class="k">Accel</span><span id="t-accel">—</span></div>
+        <div class="stat-extra"><span class="k">Yaw / Pitch / Roll</span><span id="t-ypr">—</span></div>
         <div><span class="k">Battery</span><span id="t-batt">—</span></div>
       </div>
       <canvas id="spark" class="spark" aria-label="Speed, last 30 seconds"></canvas>
       <canvas id="minimap" class="minimap" aria-label="Map of where Ollie has been"></canvas>
+      <div class="nav-row">
       <div class="nav-buttons">
-        <button id="home-btn" class="btn">⌂ Set home</button>
-        <button id="return-btn" class="btn">↩ Return home</button>
+        <button id="home-btn" class="btn">⌂ <span class="long">Set home</span><span class="short">Home</span></button>
+        <button id="return-btn" class="btn">↩ <span class="long">Return home</span><span class="short">Return</span></button>
       </div>
       <div class="nav-buttons">
-        <button id="draw-btn" class="btn">✎ Draw path</button>
-        <button id="path-btn" class="btn" disabled>▶ Run path</button>
+        <button id="draw-btn" class="btn">✎ <span class="long">Draw path</span><span class="short">Draw</span></button>
+        <button id="path-btn" class="btn" disabled>▶ <span class="long">Run path</span><span class="short">Run</span></button>
         <button id="path-clear" class="btn" disabled>Clear</button>
+      </div>
       </div>
       <label class="toggle"><input type="checkbox" id="fence-toggle"> Invisible fence
         <input id="fence-radius" type="range" min="1" max="10" step="0.5" value="3"> <output id="fence-out">3 m</output>
@@ -178,6 +189,15 @@
   <div id="stop-bar" class="stop-bar" hidden>
     <button id="stop-btn" class="btn stop">STOP</button>
   </div>
+
+  <!-- Phone landscape: right-hand rail (STOP always reachable by the right thumb) -->
+  <nav id="rail" class="rail">
+    <button id="rail-more" class="btn rail-btn" aria-label="Show controls">☰</button>
+    <button id="rail-aim" class="btn rail-btn">◎<span>Aim</span></button>
+    <button id="rail-rec" class="btn rail-btn rec"><span class="rec-dot"></span><span id="rail-rec-label">Rec</span></button>
+    <button id="rail-stop" class="btn stop rail-stop">STOP</button>
+  </nav>
+  <div id="drawer-scrim" class="drawer-scrim"></div>
 
   <!-- Menu -->
   <dialog id="menu">
