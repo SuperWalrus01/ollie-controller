@@ -9,7 +9,8 @@ import { TRICKS, TUNE_SCHEMA, mergeTuning, buildTrick, trickFinalizer } from './
 import { Recorder, runReplay, replaySpeed, normalizeRecording } from './replay.js';
 import { Telemetry, steerTo, updateOffset, bearing, movesInward, simplifyPath, angleDiff } from './telemetry.js';
 import { DRIVE_MODES, rampSpeed, twoThumb, tankMotors } from './drive.js';
-import { drawSparkline, drawMinimap } from './draw.js';
+import { drawSparkline, drawMinimap, drawRoutePreview } from './draw.js';
+import { toRoute, placeRoute, routeLength, normalizeRoute } from './routes.js';
 
 const $ = (id) => document.getElementById(id);
 const capture = (el, id) => { try { el.setPointerCapture(id); } catch { /* synthetic or already-released pointer */ } };
@@ -22,6 +23,7 @@ const KEEPALIVE_MS = 500;
 const BATTERY_POLL_MS = 30_000;
 const SETTINGS_KEY = 'ollie.settings';
 const RECORDINGS_KEY = 'ollie.recordings';
+const ROUTES_KEY = 'ollie.routes';
 
 const clampNum = (v, lo, hi, dflt) => (Number.isFinite(Number(v)) && v !== null ? Math.min(hi, Math.max(lo, Number(v))) : dflt);
 const saved = store.get(SETTINGS_KEY, {}) || {};
@@ -36,6 +38,8 @@ const s = {
   tuning: mergeTuning(saved.tuning),
   loopReplay: !!saved.loopReplay,
   ignoreCap: !!saved.ignoreCap,
+  loopRoute: !!saved.loopRoute,
+  teach: null,           // {pts} while teaching a route by driving
   fence: { on: false, radiusM: clampNum(saved.fenceRadiusM, 1, 10, 3), tripped: false },
 
   target: null,          // {heading, speed} or null = stopped
@@ -86,7 +90,7 @@ const vibrate = (p) => { try { navigator.vibrate?.(p); } catch { /* not supporte
 function saveSettings() {
   store.set(SETTINGS_KEY, {
     mode: s.mode, maxSpeed: s.maxSpeed, color: s.color, layout: s.layout, tuning: s.tuning,
-    loopReplay: s.loopReplay, ignoreCap: s.ignoreCap, fenceRadiusM: s.fence.radiusM,
+    loopReplay: s.loopReplay, ignoreCap: s.ignoreCap, fenceRadiusM: s.fence.radiusM, loopRoute: s.loopRoute,
   });
 }
 
@@ -149,6 +153,7 @@ function onDisconnected() {
   s.cruise = false;
   s.rawActive = false;
   s.streaming.on = false;
+  if (s.teach) { s.teach = null; log('Teaching cancelled: disconnected'); }
   releaseInputs();
   releaseWakeLock();
 }
@@ -214,6 +219,10 @@ function handleStream(data) {
   const hadNav = tel.hasOdom && tel.hasVelocity;
   tel.ingest(f, now);
   if (!hadNav && tel.hasOdom && tel.hasVelocity) render();   // enable navigation buttons once data arrives
+  if (s.teach && tel.rel) {
+    const last = s.teach.pts.at(-1);
+    if (!last || Math.hypot(tel.rel.x - last.x, tel.rel.y - last.y) >= 3) s.teach.pts.push({ ...tel.rel });
+  }
   estimateOffset(f, now);
   fenceWatch();
   s.telDirty = true;
@@ -488,17 +497,192 @@ function returnHome() {
   }, { usesLoop: true });
 }
 
+async function followPoints(pts, signal) {
+  for (let i = 0; i < pts.length; i++) {
+    s.seqProgress = i / pts.length;
+    await goTo(pts[i], signal);
+  }
+  s.seqProgress = 1;
+}
+
 function runPath() {
   const pts = [...s.path];
   if (!pts.length) return;
   runSequence('nav', 'Follow path', async (signal) => {
     await ensureCalibrated(signal);
-    for (let i = 0; i < pts.length; i++) {
-      s.seqProgress = i / pts.length;
-      await goTo(pts[i], signal);
-    }
-    s.seqProgress = 1;
+    await followPoints(pts, signal);
   }, { usesLoop: true });
+}
+
+// ---------- Teach by driving + route library ----------
+
+const navReady = () => connected() && tel.hasOdom && tel.hasVelocity && !s.streaming.fallback;
+
+function startTeach() {
+  if (!navReady() || s.seq || s.teach) return;
+  s.teach = { pts: tel.rel ? [{ ...tel.rel }] : [] };
+  log('Teaching: drive the route, then tap Save route');
+  render();
+}
+
+function cancelTeach() {
+  if (!s.teach) return;
+  s.teach = null;
+  log('Teaching cancelled');
+  render();
+}
+
+async function finishTeach() {
+  const t = s.teach;
+  if (!t) return;
+  s.teach = null;
+  render();
+  await saveRoute(t.pts, 'taught');
+}
+
+/** Convert odometer points to an aim-frame route and save it to the library. */
+async function saveRoute(odomPts, source) {
+  if (s.offset == null) {
+    await ask({ title: "Can't save yet", msg: "Ollie's heading isn't calibrated. Drive straight for a second or two, then try again.", okLabel: 'OK' });
+    return;
+  }
+  const points = toRoute(odomPts, s.offset);
+  if (!points) { await ask({ title: 'Route too short', msg: 'Drive at least ~20 cm.', okLabel: 'OK' }); return; }
+  const lenM = (routeLength(points) / 100).toFixed(1);
+  const name = await ask({
+    title: 'Save route',
+    msg: `${lenM} m · ${points.length} waypoints`,
+    value: `${source === 'drawn' ? 'Drawn' : 'Route'} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+    okLabel: 'Save',
+  });
+  if (name == null) { log('Route discarded'); return; }
+  const list = loadRoutes();
+  list.unshift({ name: name.trim() || 'Untitled route', createdAt: new Date().toISOString(), source, points });
+  saveRoutes(list);
+  log(`Saved route "${list[0].name}" (${lenM} m)`);
+}
+
+function loadRoutes() {
+  const list = store.get(ROUTES_KEY, []);
+  return Array.isArray(list) ? list.filter((r) => r && Array.isArray(r.points) && r.points.length >= 2) : [];
+}
+
+function saveRoutes(list) {
+  if (!store.set(ROUTES_KEY, list)) log('⚠ Could not save routes — storage unavailable. Export them to keep them.');
+  renderRoutes();
+}
+
+function runRoute(r) {
+  $('routes').close();
+  runSequence('nav', `Route: ${r.name}`, async (signal) => {
+    await ensureCalibrated(signal);
+    do {
+      const pts = placeRoute(r.points, s.offset, tel.rel).slice(1);   // start where Ollie is now
+      s.path = pts;
+      render();
+      await followPoints(pts, signal);
+    } while (s.loopRoute && !signal.aborted);
+  }, { usesLoop: true });
+}
+
+function renderRoutes() {
+  const list = loadRoutes();
+  const box = $('route-list');
+  box.textContent = '';
+  if (!list.length) {
+    box.innerHTML = '<p class="small muted">No routes yet. Tap <b>🎓 Teach route</b>, drive a route, then save it. You can also save a drawn path.</p>';
+    return;
+  }
+  list.forEach((r, i) => {
+    const item = document.createElement('div');
+    item.className = 'rec-item route-item';
+    const canvas = document.createElement('canvas');
+    const info = document.createElement('div');
+    info.className = 'info';
+    const title = document.createElement('strong');
+    title.textContent = r.name;
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    meta.textContent = `${(routeLength(r.points) / 100).toFixed(1)} m · ${r.source === 'drawn' ? 'drawn' : 'taught'} · ${new Date(r.createdAt).toLocaleDateString()}`;
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    for (const [act, label] of [['run', '▶'], ['rename', '✎'], ['export', '⤓'], ['copy', '⧉'], ['delete', '🗑']]) {
+      const b = document.createElement('button');
+      b.className = 'btn';
+      b.textContent = label;
+      b.dataset.act = act;
+      b.dataset.i = i;
+      b.setAttribute('aria-label', `${act} ${r.name}`);
+      if (act === 'run') b.disabled = !navReady() || !!s.seq || !!s.teach;
+      actions.append(b);
+    }
+    info.append(title, meta, actions);
+    item.append(canvas, info);
+    box.append(item);
+    requestAnimationFrame(() => drawRoutePreview(canvas, r.points));
+  });
+}
+
+async function routeAction(act, i) {
+  const list = loadRoutes();
+  const r = list[i];
+  if (!r) return;
+  if (act === 'run') runRoute(r);
+  if (act === 'rename') {
+    const name = await ask({ title: 'Rename route', value: r.name, okLabel: 'Rename' });
+    if (name != null && name.trim()) { r.name = name.trim(); saveRoutes(list); }
+  }
+  if (act === 'delete') {
+    if (await ask({ title: `Delete "${r.name}"?`, msg: 'This cannot be undone.', okLabel: 'Delete' })) {
+      list.splice(i, 1);
+      saveRoutes(list);
+    }
+  }
+  if (act === 'export') exportJSON(r, r.name);
+  if (act === 'copy') copyJSON(r, r.name, $('route-import-text'));
+}
+
+function importRoute() {
+  const text = $('route-import-text').value.trim();
+  if (!text) return;
+  try {
+    const r = normalizeRoute(JSON.parse(text));
+    const list = loadRoutes();
+    list.unshift(r);
+    saveRoutes(list);
+    $('route-import-text').value = '';
+    log(`Imported route "${r.name}"`);
+  } catch (err) {
+    log(`Route import failed: ${err.message}`);
+    ask({ title: 'Import failed', msg: err.message, okLabel: 'OK' });
+  }
+}
+
+// ---------- Export / copy helpers (recordings + routes) ----------
+
+function exportJSON(obj, name) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${name.replace(/[^\w-]+/g, '_') || 'ollie'}.json`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  log(`Exported "${name}" (if nothing downloaded in Bluefy, use ⧉ copy instead)`);
+}
+
+async function copyJSON(obj, name, fallbackBox) {
+  const json = JSON.stringify(obj);
+  try {
+    await navigator.clipboard.writeText(json);
+    log(`Copied "${name}" to the clipboard`);
+  } catch {
+    fallbackBox.value = json;
+    fallbackBox.closest('details').open = true;
+    fallbackBox.select();
+    log('Clipboard blocked — JSON put in the import box; select and copy it');
+  }
 }
 
 // ---------- Record & replay ----------
@@ -617,30 +801,8 @@ async function recordingAction(act, i) {
       saveRecordings(list);
     }
   }
-  if (act === 'export') {
-    const blob = new Blob([JSON.stringify(r, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${r.name.replace(/[^\w-]+/g, '_') || 'recording'}.json`;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    log(`Exported "${r.name}" (if nothing downloaded in Bluefy, use ⧉ copy instead)`);
-  }
-  if (act === 'copy') {
-    const json = JSON.stringify(r);
-    try {
-      await navigator.clipboard.writeText(json);
-      log(`Copied "${r.name}" to the clipboard`);
-    } catch {
-      const box = $('import-text');
-      box.value = json;
-      box.closest('details').open = true;
-      box.select();
-      log('Clipboard blocked — JSON put in the import box; select and copy it');
-    }
-  }
+  if (act === 'export') exportJSON(r, r.name);
+  if (act === 'copy') copyJSON(r, r.name, $('import-text'));
 }
 
 function importRecording() {
@@ -934,14 +1096,23 @@ function render() {
   $('rail-aim').lastChild.textContent = s.aiming ? 'Done' : 'Aim';
   $('recordings-btn').disabled = !!s.seq;
 
+  // Teaching
+  $('teach-bar').hidden = !s.teach;
+  for (const id of ['teach-btn', 'drawer-teach']) $(id).disabled = !navReady() || !!s.seq || !!s.teach;
+  $('rail-teach').disabled = !s.teach && (!navReady() || !!s.seq);
+  $('rail-teach').classList.toggle('teaching', !!s.teach);
+  $('rail-teach-label').textContent = s.teach ? 'Save' : 'Teach';
+  $('save-path-btn').disabled = !s.path.length || !!s.seq || s.offset == null;
+  $('loop-route-toggle').checked = s.loopRoute;
+
   // Telemetry / nav controls
-  const navReady = connected() && tel.hasOdom && tel.hasVelocity && !s.streaming.fallback;
-  $('return-btn').disabled = !navReady || !!s.seq;
+  const navOk = navReady();
+  $('return-btn').disabled = !navOk || !!s.seq;
   $('home-btn').disabled = !tel.hasOdom || !!s.seq;
-  $('draw-btn').disabled = !navReady || !!s.seq;
+  $('draw-btn').disabled = !navOk || !!s.seq;
   $('draw-btn').innerHTML = s.drawing ? '✕ Cancel' : '✎ <span class="long">Draw path</span><span class="short">Draw</span>';
   $('draw-btn').classList.toggle('on', s.drawing);
-  $('path-btn').disabled = !navReady || !s.path.length || !!s.seq;
+  $('path-btn').disabled = !navOk || !s.path.length || !!s.seq;
   $('path-clear').disabled = !s.path.length || !!s.seq;
   $('fence-toggle').checked = s.fence.on;
   $('fence-radius').value = s.fence.radiusM;
@@ -974,7 +1145,7 @@ function renderTelemetry() {
   s.mapView = drawMinimap($('minimap'), {
     trail: tel.trail, rel, home: tel.home,
     fenceCm: s.fence.on ? fenceCm() : 0,
-    path: s.path, draft: s.draft ?? [],
+    path: s.path, draft: s.draft ?? s.teach?.pts ?? [],
     view: s.drawing ? s.mapView : null,
   });
 }
@@ -990,6 +1161,7 @@ function uiFrame(ts) {
     $('rec-label').textContent = `Stop ${t}`;
     $('rail-rec-label').textContent = t;
   }
+  if (s.teach) $('teach-len').textContent = `${(routeLength(s.teach.pts) / 100).toFixed(1)} m`;
   if (s.seq) $('seq-progress').style.width = `${Math.round((s.seqProgress ?? 0) * 100)}%`;
   if (!$('console').hidden) $('bad-count').textContent = `· bad bytes ${link.badBytes} · bad stream ${tel.badPackets}`;
   if (s.telemetryOpen && s.telDirty) { s.telDirty = false; renderTelemetry(); }
@@ -1262,6 +1434,24 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 window.addEventListener('pagehide', () => emergencyStop());
+
+// Teach + routes
+$('teach-btn').addEventListener('click', startTeach);
+$('drawer-teach').addEventListener('click', () => { setDrawer(false); startTeach(); });
+$('rail-teach').addEventListener('click', () => (s.teach ? finishTeach() : startTeach()));
+$('teach-save').addEventListener('click', finishTeach);
+$('teach-cancel').addEventListener('click', cancelTeach);
+const openRoutes = () => { setDrawer(false); renderRoutes(); $('routes').showModal(); };
+$('routes-btn').addEventListener('click', openRoutes);
+$('drawer-routes').addEventListener('click', openRoutes);
+$('routes-close').addEventListener('click', () => $('routes').close());
+$('route-list').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-act]');
+  if (b) routeAction(b.dataset.act, Number(b.dataset.i));
+});
+$('loop-route-toggle').addEventListener('change', (e) => { s.loopRoute = e.target.checked; saveSettings(); });
+$('route-import-btn').addEventListener('click', importRoute);
+$('save-path-btn').addEventListener('click', () => saveRoute(s.path, 'drawn'));
 
 // Phone landscape: rail + drawer
 const setDrawer = (open) => document.body.classList.toggle('drawer-open', open);

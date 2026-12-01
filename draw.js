@@ -102,3 +102,28 @@ export function drawMinimap(canvas, { trail, rel, home, fenceCm, path, draft, vi
   ctx.fillText(`grid ${step / 100} m`, 6, h - 6);
   return { scale, cx, cy, extent };
 }
+
+/** Small thumbnail of an aim-frame route (+Y up), fitted to the canvas. */
+export function drawRoutePreview(canvas, points) {
+  const { ctx, w, h } = fit(canvas);
+  if (points.length < 2) return;
+  const xs = points.map((p) => p.x);
+  const ys = points.map((p) => p.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const scale = (Math.min(w, h) - 14) / Math.max(30, maxX - minX, maxY - minY);
+  const ox = w / 2 - ((minX + maxX) / 2) * scale;
+  const oy = h / 2 + ((minY + maxY) / 2) * scale;
+  const sx = (x) => ox + x * scale;
+  const sy = (y) => oy - y * scale;
+  ctx.strokeStyle = css('--green');
+  ctx.lineWidth = 2;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  points.forEach((p, i) => (i ? ctx.lineTo(sx(p.x), sy(p.y)) : ctx.moveTo(sx(p.x), sy(p.y))));
+  ctx.stroke();
+  ctx.fillStyle = css('--text');
+  ctx.beginPath(); ctx.arc(sx(points[0].x), sy(points[0].y), 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = css('--accent');
+  const end = points.at(-1);
+  ctx.beginPath(); ctx.arc(sx(end.x), sy(end.y), 3.5, 0, Math.PI * 2); ctx.fill();
+}

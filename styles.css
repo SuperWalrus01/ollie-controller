@@ -361,3 +361,20 @@ body.driving .screen { padding-bottom: calc(110px + env(safe-area-inset-bottom))
 
   #console { left: auto; right: var(--rail-total); bottom: 0; width: min(440px, 52vw); height: 46vh; }
 }
+
+/* ---------- Teach mode + route library ---------- */
+.landscape-only { display: none; }
+.teach-bar { border-color: var(--yellow); }
+.teach-bar .row.two { margin-top: 8px; }
+.route-item { display: grid; grid-template-columns: 64px 1fr; gap: 10px; align-items: center; }
+.route-item canvas { width: 64px; height: 64px; background: #14171b; border-radius: 10px; }
+.route-item .info { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.route-item .actions { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+
+@media (orientation: landscape) and (max-height: 500px) {
+  .landscape-only { display: grid; }
+  .nav-extra { display: none !important; }
+  #teach-bar { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: 25; width: min(46vw, 380px); background: var(--card); box-shadow: 0 6px 20px rgba(0,0,0,.5); }
+  .rail-btn.teaching { background: var(--yellow); color: #000; }
+  .rail-stop { min-height: 70px; }
+}

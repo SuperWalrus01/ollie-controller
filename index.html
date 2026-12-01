@@ -64,6 +64,15 @@
       <div class="progress"><div id="seq-progress"></div></div>
     </div>
 
+    <!-- Teaching a route -->
+    <div id="teach-bar" class="seq-bar teach-bar" hidden>
+      <div class="seq-row"><span>🎓 Teaching route · <span id="teach-len">0.0 m</span></span><span class="muted small">drive it now</span></div>
+      <div class="row two">
+        <button id="teach-cancel" class="btn">Cancel</button>
+        <button id="teach-save" class="btn primary">Save route</button>
+      </div>
+    </div>
+
     <div class="drive-cols">
     <div class="col-controls">
     <div id="drive-area">
@@ -142,6 +151,11 @@
       <div id="tune-sliders"></div>
     </div>
 
+    <div class="rec-row landscape-only">
+      <button id="drawer-teach" class="btn">🎓 Teach route</button>
+      <button id="drawer-routes" class="btn">📚 Routes</button>
+    </div>
+
     <div class="rec-row">
       <button id="rec-btn" class="btn rec"><span class="rec-dot"></span><span id="rec-label">Record</span></button>
       <button id="recordings-btn" class="btn">▶ Recordings</button>
@@ -174,6 +188,11 @@
         <button id="path-clear" class="btn" disabled>Clear</button>
       </div>
       </div>
+      <div class="nav-buttons nav-extra">
+        <button id="teach-btn" class="btn">🎓 Teach route</button>
+        <button id="routes-btn" class="btn">📚 Routes</button>
+        <button id="save-path-btn" class="btn" disabled>💾 Save path</button>
+      </div>
       <label class="toggle"><input type="checkbox" id="fence-toggle"> Invisible fence
         <input id="fence-radius" type="range" min="1" max="10" step="0.5" value="3"> <output id="fence-out">3 m</output>
       </label>
@@ -194,6 +213,7 @@
   <nav id="rail" class="rail">
     <button id="rail-more" class="btn rail-btn" aria-label="Show controls">☰</button>
     <button id="rail-aim" class="btn rail-btn">◎<span>Aim</span></button>
+    <button id="rail-teach" class="btn rail-btn">🎓<span id="rail-teach-label">Teach</span></button>
     <button id="rail-rec" class="btn rail-btn rec"><span class="rec-dot"></span><span id="rail-rec-label">Rec</span></button>
     <button id="rail-stop" class="btn stop rail-stop">STOP</button>
   </nav>
@@ -235,6 +255,23 @@
         <summary>Import recording</summary>
         <textarea id="import-text" rows="4" placeholder='Paste recording JSON here'></textarea>
         <button id="import-btn" class="btn">Import</button>
+      </details>
+    </div>
+  </dialog>
+
+  <!-- Route library -->
+  <dialog id="routes">
+    <div class="menu">
+      <div class="dlg-head"><strong>Routes</strong><button id="routes-close" class="link">Done</button></div>
+      <div class="card aim-hint">
+        <span class="small">A route starts wherever Ollie is now, relative to its aim. <b>Aim first and give it room.</b></span>
+      </div>
+      <label class="toggle"><input type="checkbox" id="loop-route-toggle"> Loop route</label>
+      <div id="route-list" class="rec-list"></div>
+      <details class="import">
+        <summary>Import route</summary>
+        <textarea id="route-import-text" rows="4" placeholder='Paste route JSON here'></textarea>
+        <button id="route-import-btn" class="btn">Import</button>
       </details>
     </div>
   </dialog>

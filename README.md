@@ -41,6 +41,10 @@ firmware can't stream odometer/velocity, to test the fallback.
   battery (polled every 30 s), a 30 s speed sparkline and a live **map**.
 - **Navigation**: Set home, **Return home**, **Draw a path** on the map and run it, and an
   **invisible fence** that stops Ollie at a set radius and only lets it drive back in.
+- **Teach by driving + route library**: tap 🎓 Teach route, drive, then Save route. The app records
+  the path Ollie actually travelled (from the odometer), not your joystick moves. Routes are stored
+  relative to Ollie's aim and start point, so ▶ runs them from wherever Ollie is now. Drawn paths can be
+  saved too (💾). Loop, rename, delete, export, copy and import, like recordings.
 - **iPad**: on wide screens the controls and the map sit side by side.
 - **iPhone landscape**: joystick (or throttle) on the left, map in the middle, a rail with STOP, Aim and Record on the right; everything else is in the ☰ drawer.
 
@@ -81,4 +85,5 @@ npm test
 - `tricks.js`, `sequence.js`: trick step lists and the abortable runner
 - `replay.js`: recorder and drift-free replay scheduler
 - `telemetry.js`, `drive.js`: telemetry state, navigation maths, ramp / two-thumb / tank mappings
-- `draw.js`: sparkline and map canvases; `storage.js`: guarded localStorage
+- `routes.js`: taught/drawn routes (aim-frame storage, placement, import)
+- `draw.js`: sparkline, map and route-thumbnail canvases; `storage.js`: guarded localStorage
