@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0d10">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Ollie Controller</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <!-- Connect screen -->
+  <main id="connect-screen" class="screen">
+    <h1>Ollie Controller</h1>
+
+    <div class="card status-card">
+      <span class="dot" id="dot"></span>
+      <span id="status-text">Not connected</span>
+    </div>
+    <p id="lost-msg" class="warn small" hidden></p>
+
+    <div id="no-bt" class="card warn" hidden>
+      <strong>This browser can't use Bluetooth.</strong>
+      <p>On iPhone, open this page in the free <b>Bluefy</b> browser from the App Store (Safari can't do it). On a computer, use Chrome or Edge.</p>
+      <p><a href="?mock">Try the demo without a robot →</a></p>
+    </div>
+
+    <button id="connect-btn" class="btn primary big">Connect to Ollie</button>
+    <button id="reconnect-btn" class="btn big" hidden>Reconnect</button>
+
+    <ul class="tips">
+      <li>Close the <b>Sphero Edu</b> app first — Ollie takes one connection at a time.</li>
+      <li>Wake Ollie by putting it on the charger or giving it a shake. It shows up as <code>2B-xxxx</code>.</li>
+      <li>After connecting, use <b>Aim</b> so forward on the joystick is away from you.</li>
+    </ul>
+
+    <p id="mock-note" class="small muted" hidden>Demo mode — using a fake robot. <a href="./">Use a real robot</a></p>
+    <button id="console-toggle-1" class="link small">Show debug console</button>
+  </main>
+
+  <!-- Drive screen -->
+  <main id="drive-screen" class="screen" hidden>
+    <header class="topbar">
+      <button id="disconnect-btn" class="link">Disconnect</button>
+      <span id="robot-name" class="title">Ollie</span>
+      <button id="menu-btn" class="link icon" aria-label="More">•••</button>
+    </header>
+
+    <div class="infobar">
+      <span id="battery" class="muted">🔋 —</span>
+      <span id="reconnecting" class="warn small" hidden>Reconnecting…</span>
+      <span id="collisions" class="orange" hidden></span>
+      <span id="script-badge" class="accent" hidden>▶ Script</span>
+    </div>
+
+    <section id="joy-pad" class="pad joystick" aria-label="Drive joystick">
+      <div class="ring"></div>
+      <div class="arrow">▲</div>
+      <div id="knob" class="knob"></div>
+    </section>
+
+    <section id="aim-pad" class="pad panel" hidden>
+      <h2>Aim mode</h2>
+      <p class="muted small">Drag left/right until Ollie's blue tail light faces you, then tap <b>Done</b>.</p>
+      <div class="big-num"><span>⟷</span><span id="aim-deg">0°</span></div>
+    </section>
+
+    <section id="tilt-pad" class="pad panel" hidden>
+      <h2>Tilt to drive</h2>
+      <p class="muted small">Hold this area and tilt the phone. Let go to stop.</p>
+      <div id="tilt-hold" class="hold">HOLD TO DRIVE</div>
+    </section>
+
+    <div class="speed">
+      <label for="speed">Max speed</label>
+      <output id="speed-out">35%</output>
+      <input id="speed" type="range" min="10" max="100" step="5" value="35">
+    </div>
+
+    <div class="controls">
+      <label class="color-wrap" aria-label="Colour"><input id="color" type="color" value="#00ff00"></label>
+      <button id="aim-btn" class="btn">◎ Aim</button>
+      <button id="boost-btn" class="btn boost">⚡ Boost</button>
+    </div>
+
+    <button id="stop-btn" class="btn stop">STOP</button>
+  </main>
+
+  <!-- Menu -->
+  <dialog id="menu">
+    <form method="dialog" class="menu">
+      <label class="toggle"><input type="checkbox" id="tilt-toggle"> Tilt to drive</label>
+      <label class="toggle"><input type="checkbox" id="console-toggle"> Debug console</label>
+      <div class="menu-group">
+        <span class="muted small">Scripted moves</span>
+        <div class="row">
+          <button value="square" data-script="square" class="btn">Square</button>
+          <button value="eight" data-script="eight" class="btn">Figure 8</button>
+          <button value="spin" data-script="spin" class="btn">Spin</button>
+        </div>
+      </div>
+      <button value="battery" id="battery-btn" class="btn">Refresh battery</button>
+      <button value="collide" id="collide-btn" class="btn" hidden>Simulate collision (demo)</button>
+      <button value="drop" id="drop-btn" class="btn" hidden>Simulate drop (demo)</button>
+      <button value="sleep" id="sleep-btn" class="btn danger">Put robot to sleep</button>
+      <button value="close" class="btn">Close</button>
+    </form>
+  </dialog>
+
+  <!-- Debug console -->
+  <section id="console" hidden>
+    <div class="console-head">
+      <span>Debug console</span>
+      <span>
+        <button id="console-copy" class="link small">Copy</button>
+        <button id="console-clear" class="link small">Clear</button>
+        <button id="console-close" class="link small">Hide</button>
+      </span>
+    </div>
+    <div id="console-log"></div>
+  </section>
+</body>
+</html>
