@@ -398,7 +398,7 @@ export class MockRobot extends BaseLink {
     if (!this.connected || !this.stream) return;
     const values = {
       pitch: Math.sin(Date.now() / 700) * 3, roll: Math.cos(Date.now() / 900) * 2,
-      yaw: norm180(this.dir - this.offset),
+      yaw: norm180(this.offset - this.dir),   // counter-clockwise positive, like the real Ollie
       odomX: this.x, odomY: this.y,
       accelOne: 1000 + Math.abs(this.vTarget - this.v) * 0.3,
       veloX: this.vx, veloY: this.vy,

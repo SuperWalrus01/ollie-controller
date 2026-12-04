@@ -64,6 +64,7 @@ const s = {
   cruise: false,
   thumbs: { throttle: 0, steer: 0, heading: 0, active: false },
   kbd: false,            // a WASD / arrow key is held (keyboard drives like the two-thumb layout)
+  kbdReversing: false,   // S held: both wheels run backwards on raw motors instead of turning round
   tank: { l: 0, r: 0 },
   lastTank: null,
   rawActive: false,      // robot is on raw motors (stabilization off)
@@ -301,6 +302,7 @@ function tick() {
   }
 
   if (s.seq && !s.seq.usesLoop) return;               // tricks & replays drive the motors themselves
+  if (s.kbdReversing) { if (s.seq || s.aiming || s.tilt) endKbdReverse(); else { tankTick(now); return; } }
   if (s.layout === 'tank' && !s.kbd && !s.seq && !s.aiming && !s.tilt) { tankTick(now); return; }
 
   let desired = s.target;
@@ -1308,6 +1310,7 @@ function releaseInputs() {
   s.tank.r = 0;
   keysDown.clear();
   s.kbd = false;
+  s.kbdReversing = false;
 }
 
 // ---------- Keyboard (laptops) ----------
@@ -1324,6 +1327,26 @@ function typingInField(e) {
   return el instanceof HTMLElement && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
 }
 
+// Roll can only point Ollie somewhere and drive forward, so "back" via Roll means spinning round first.
+// S instead runs both wheels backwards (raw motors, like Tank), steering by slowing one wheel.
+const REVERSE_STEER = 0.4;   // inner wheel speed while turning in reverse
+
+function startKbdReverse() {
+  if (!s.kbdReversing) { s.kbdReversing = true; s.thumbs.active = false; }
+}
+
+/** Back on Roll after reversing: keep facing the way Ollie ended up, so it doesn't spin back. */
+function endKbdReverse() {
+  if (!s.kbdReversing) return;
+  s.kbdReversing = false;
+  s.tank.l = 0;
+  s.tank.r = 0;
+  const f = tel.fields;
+  // Streaming yaw is counter-clockwise-positive in the Roll heading frame (measured on a real Ollie).
+  if (s.streaming.on && f && Number.isFinite(f.yaw)) s.lastHeading = Math.round(norm360(-f.yaw));
+  tankTick(performance.now(), true);
+}
+
 function applyKeys(shift) {
   const has = (d) => [...keysDown].some((k) => DRIVE_KEYS[k] === d);
   const scale = shift ? 0.5 : 1;
@@ -1331,6 +1354,14 @@ function applyKeys(shift) {
   const steer = (has('right') ? 1 : 0) - (has('left') ? 1 : 0);
   const wasDriving = s.kbd;
   s.kbd = keysDown.size > 0;
+  if (throttle < 0) {
+    // Reversing, car-style: D swings the back to the right (left wheel faster backwards).
+    startKbdReverse();
+    s.tank.l = throttle * (steer < 0 ? REVERSE_STEER : 1);
+    s.tank.r = throttle * (steer > 0 ? REVERSE_STEER : 1);
+    return;
+  }
+  endKbdReverse();
   if (s.kbd) {
     startThumbs();
     s.thumbs.throttle = throttle;
