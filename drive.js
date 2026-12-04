@@ -2,11 +2,11 @@
 
 import { norm360 } from './telemetry.js';
 
-/** accel = how much of full speed can be added per second. rotationRate = Sphero CID 0x03 (×0.784 °/s). */
+/** accel = how much of full speed can be added per second. (Ollie rejects Set Rotation Rate, CID 0x03, so modes don't set it.) */
 export const DRIVE_MODES = {
-  beginner: { label: 'Beginner', maxSpeed: 0.25, accel: 0.8, rotationRate: 0x50 },
-  normal:   { label: 'Normal',   maxSpeed: 0.45, accel: 2.0, rotationRate: 0xc8 },
-  sport:    { label: 'Sport',    maxSpeed: 1.0,  accel: 6.0, rotationRate: 0xff },
+  beginner: { label: 'Beginner', maxSpeed: 0.25, accel: 0.8 },
+  normal:   { label: 'Normal',   maxSpeed: 0.45, accel: 2.0 },
+  sport:    { label: 'Sport',    maxSpeed: 1.0,  accel: 6.0 },
 };
 
 export const TWO_THUMB_TURN_DPS = 180;   // steering rate at full right-thumb deflection

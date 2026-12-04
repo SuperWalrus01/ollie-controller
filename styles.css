@@ -383,3 +383,5 @@ body.driving .screen { padding-bottom: calc(110px + env(safe-area-inset-bottom))
 .kbd-hint { display: none; margin: 6px 0 0; color: var(--muted); font-size: 12px; text-align: center; line-height: 1.9; }
 .kbd-hint kbd { font: 600 11px ui-monospace, monospace; padding: 1px 5px; margin: 0 1px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; color: var(--text); }
 @media (hover: hover) and (pointer: fine) { .kbd-hint { display: block; } }
+.kbd-status { font: 600 12px system-ui; padding: 2px 8px; margin-right: 6px; border-radius: 999px; border: 1px solid var(--orange); color: var(--orange); background: transparent; cursor: pointer; }
+.kbd-status.on { border-color: var(--green); color: var(--green); }

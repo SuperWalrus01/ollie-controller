@@ -29,7 +29,10 @@ Web Bluetooth only runs on **https** pages, so the files must be hosted. GitHub 
 firmware can't stream odometer/velocity, to test the fallback.
 
 ## Features
-- **Drive modes** (Beginner / Normal / Sport): speed cap, acceleration ramp, rotation rate.
+- **Drive modes** (Beginner / Normal / Sport): speed cap and acceleration ramp.
+- **Keyboard** (laptops): W A S D / arrows drive (S reverses on the wheels), Shift = half speed,
+  Space/Esc stop, Q/E spin, F flip, B boost, R record, H return home. The "⌨ Keys active" label
+  shows whether key presses reach the page; click the page first.
 - **Layouts**: Joystick (with **Cruise**: releasing holds speed), **Two-thumb** (throttle + steering),
   **Tank** (one thumb per wheel, raw motors).
 - **Tricks**: Spin L/R, Flip, Boost. They're declarative step lists in `tricks.js`. Turn on the debug
@@ -59,7 +62,7 @@ Only one sequence runs at a time, and the joystick is greyed out while it does.
 | Flip forward power / time | tune panel, `TRICK_DEFAULTS.flip` | 255 / 400 ms |
 | Flip reverse power / time | tune panel, `TRICK_DEFAULTS.flip` | 255 / 250 ms |
 | Boost time | tune panel, `TRICK_DEFAULTS.boost` | 1500 ms |
-| Mode speed / acceleration / rotation rate | `DRIVE_MODES` in `drive.js` | 25/45/100 %, 0.8/2/6 per s, 0x50/0xC8/0xFF |
+| Mode speed / acceleration | `DRIVE_MODES` in `drive.js` | 25/45/100 %, 0.8/2/6 per s |
 | Two-thumb turn rate | `TWO_THUMB_TURN_DPS` in `drive.js` | 180 °/s |
 | Navigation arrive distance / slow-down zone / min speed | `steerTo()` in `telemetry.js` | 15 cm / 60 cm / 28 |
 | Navigation top speed | `goTo()` in `app.js` | min(cap, 60 %) |

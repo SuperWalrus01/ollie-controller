@@ -138,7 +138,6 @@ function onConnected() {
   const [r, g, b] = hexToRgb(s.color);
   link.send(Commands.setRGB(r, g, b));
   link.send(Commands.collisionDetection());
-  link.send(Commands.setRotationRate(DRIVE_MODES[s.mode].rotationRate));
   clearInterval(s.loop);
   s.lastTick = 0;
   s.loop = setInterval(tick, 1000 / DRIVE_HZ);
@@ -927,7 +926,6 @@ function setTiltHeld(held) {
 function setMode(mode) {
   s.mode = mode;
   s.maxSpeed = DRIVE_MODES[mode].maxSpeed;
-  if (connected()) link.send(Commands.setRotationRate(DRIVE_MODES[mode].rotationRate));
   saveSettings();
   render();
 }
@@ -1408,6 +1406,17 @@ document.addEventListener('keyup', (e) => {
   keysDown.delete(e.code);
   applyKeys(e.shiftKey);
 });
+// Show whether key presses will reach this page (they go to whichever window is in front).
+function renderKbdStatus() {
+  const el = $('kbd-status');
+  const on = document.hasFocus();
+  el.textContent = on ? '⌨ Keys active' : '⌨ Click here to drive with keys';
+  el.classList.toggle('on', on);
+}
+window.addEventListener('focus', renderKbdStatus);
+window.addEventListener('blur', renderKbdStatus);
+$('kbd-status').addEventListener('click', () => { window.focus(); renderKbdStatus(); });
+renderKbdStatus();
 // Releasing keys while another window has focus never reaches us: stop instead of driving on.
 window.addEventListener('blur', () => { if (s.kbd) { keysDown.clear(); applyKeys(false); } });
 
