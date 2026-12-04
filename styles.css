@@ -378,3 +378,8 @@ body.driving .screen { padding-bottom: calc(110px + env(safe-area-inset-bottom))
   .rail-btn.teaching { background: var(--yellow); color: #000; }
   .rail-stop { min-height: 70px; }
 }
+
+/* Keyboard hint: only on devices with a mouse/trackpad (laptops) */
+.kbd-hint { display: none; margin: 6px 0 0; color: var(--muted); font-size: 12px; text-align: center; line-height: 1.9; }
+.kbd-hint kbd { font: 600 11px ui-monospace, monospace; padding: 1px 5px; margin: 0 1px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; color: var(--text); }
+@media (hover: hover) and (pointer: fine) { .kbd-hint { display: block; } }

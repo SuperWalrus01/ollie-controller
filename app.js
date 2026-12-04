@@ -7,7 +7,7 @@ import { store } from './storage.js';
 import { sleep, runSteps, abortError } from './sequence.js';
 import { TRICKS, TUNE_SCHEMA, mergeTuning, buildTrick, trickFinalizer } from './tricks.js';
 import { Recorder, runReplay, replaySpeed, normalizeRecording } from './replay.js';
-import { Telemetry, steerTo, updateOffset, bearing, movesInward, simplifyPath, angleDiff } from './telemetry.js';
+import { Telemetry, steerTo, updateOffset, bearing, movesInward, simplifyPath, angleDiff, norm360, circularMean, OFFSET_SETTLE_MS, OFFSET_STRAIGHT_DEG } from './telemetry.js';
 import { DRIVE_MODES, rampSpeed, twoThumb, tankMotors } from './drive.js';
 import { drawSparkline, drawMinimap, drawRoutePreview } from './draw.js';
 import { toRoute, placeRoute, routeLength, normalizeRoute } from './routes.js';
@@ -17,6 +17,8 @@ const capture = (el, id) => { try { el.setPointerCapture(id); } catch { /* synth
 const params = new URLSearchParams(location.search);
 const isMock = params.has('mock');
 const link = isMock ? new MockRobot({ noMask2: params.has('nomask2') }) : new OllieBLE();
+const keysDown = new Set();  // KeyboardEvent.code of held WASD / arrow keys
+const CAL_SAMPLES = 5;     // velocity samples (10 Hz) averaged for the heading calibration
 
 const DRIVE_HZ = 15;
 const KEEPALIVE_MS = 500;
@@ -47,6 +49,8 @@ const s = {
   lastSentAt: 0,
   lastHeading: 0,
   headingSince: 0,       // when the current roll heading started (for heading calibration)
+  headingAnchor: 0,      // the heading at headingSince; drifting > OFFSET_STRAIGHT_DEG from it restarts the clock
+  calSamples: null,      // offset samples while calibrating, else null
   curSpeed: 0,           // last speed sent (for the acceleration ramp)
   lastTick: 0,
   pendingColor: null,
@@ -59,6 +63,7 @@ const s = {
   tiltHeld: false,
   cruise: false,
   thumbs: { throttle: 0, steer: 0, heading: 0, active: false },
+  kbd: false,            // a WASD / arrow key is held (keyboard drives like the two-thumb layout)
   tank: { l: 0, r: 0 },
   lastTank: null,
   rawActive: false,      // robot is on raw motors (stabilization off)
@@ -83,6 +88,8 @@ const s = {
 };
 
 const tel = new Telemetry();
+// Handle for debugging from the browser console (e.g. logging a drive test).
+window.ollieDebug = { s, tel, send: (cmd) => link.send(cmd), Commands, sendDrive: (c) => sendDrive(c) };
 const rec = new Recorder();
 const connected = () => s.linkState === 'connected';
 const vibrate = (p) => { try { navigator.vibrate?.(p); } catch { /* not supported */ } };
@@ -228,11 +235,19 @@ function handleStream(data) {
   s.telDirty = true;
 }
 
-/** Learn how roll headings map onto the odometer frame from the velocity while driving straight. */
+/**
+ * Learn how roll headings map onto the odometer frame from the velocity while driving straight.
+ * Ollie turns gradually, so velocity lags the commanded heading while it turns. Learning from those
+ * samples during navigation feeds back into the steering and makes Ollie circle, so while a
+ * navigation sequence runs the offset is frozen (except during its own calibration drive).
+ */
 function estimateOffset(f, now) {
   if (!('veloX' in f) || s.rawActive || !s.lastSent || s.lastSent.speed < 20) return;
-  if (now - s.headingSince < 400 || tel.speed < 15) return;
-  s.offset = updateOffset(s.offset, bearing(f.veloX, f.veloY) - s.lastSent.heading);
+  if (now - s.headingSince < OFFSET_SETTLE_MS || tel.speed < 15) return;
+  const sample = bearing(f.veloX, f.veloY) - s.lastSent.heading;
+  if (s.calSamples) { s.calSamples.push(norm360(sample)); return; }
+  if (s.seq?.kind === 'nav') return;
+  s.offset = updateOffset(s.offset, sample);
 }
 
 // ---------- Fence ----------
@@ -286,10 +301,10 @@ function tick() {
   }
 
   if (s.seq && !s.seq.usesLoop) return;               // tricks & replays drive the motors themselves
-  if (s.layout === 'tank' && !s.seq && !s.aiming && !s.tilt) { tankTick(now); return; }
+  if (s.layout === 'tank' && !s.kbd && !s.seq && !s.aiming && !s.tilt) { tankTick(now); return; }
 
   let desired = s.target;
-  if (!s.seq && !s.aiming && !s.tilt && s.layout === 'thumbs' && s.thumbs.active) {
+  if (!s.seq && !s.aiming && !s.tilt && (s.layout === 'thumbs' || s.kbd) && s.thumbs.active) {
     const r = twoThumb(s.thumbs.heading, s.thumbs.throttle, s.thumbs.steer, dt, s.maxSpeed);
     s.thumbs.heading = r.baseHeading;
     desired = r.cmd;
@@ -312,7 +327,12 @@ function sendDrive(cmd, { record = true } = {}) {
   }
   const c = applyFence(cmd);
   link.send(Commands.roll(c.speed, c.heading));
-  if (!s.lastSent || s.lastSent.speed === 0 || Math.abs(angleDiff(c.heading, s.lastSent.heading)) > 2) s.headingSince = now;
+  // Compare with the heading the straight stretch started at, not the last tick: a slow steady turn
+  // (1–2° per tick while steering) must not count as driving straight.
+  if (!s.lastSent || s.lastSent.speed === 0 || Math.abs(angleDiff(c.heading, s.headingAnchor)) > OFFSET_STRAIGHT_DEG) {
+    s.headingSince = now;
+    s.headingAnchor = c.heading;
+  }
   s.lastSent = { heading: c.heading, speed: c.speed };
   s.lastSentAt = now;
   s.lastHeading = c.heading;
@@ -468,13 +488,20 @@ async function ensureCalibrated(signal) {
   if (!tel.hasOdom || !tel.hasVelocity) throw new Error('no odometer/velocity data from the robot');
   if (s.offset != null) return;
   log('Calibrating heading: short drive forward…');
-  s.target = { heading: s.lastHeading, speed: Math.round(Math.min(s.maxSpeed, 0.3) * 255) };
-  const t0 = performance.now();
-  while (s.offset == null && performance.now() - t0 < 2500) await sleep(100, signal);
-  s.target = { heading: s.lastHeading, speed: 0 };
-  await sleep(300, signal);
-  if (s.offset == null) throw new Error('could not measure heading (did Ollie move?)');
-  log(`Heading offset ≈ ${Math.round(s.offset)}°`);
+  s.calSamples = [];
+  try {
+    s.target = { heading: s.lastHeading, speed: Math.round(Math.min(s.maxSpeed, 0.3) * 255) };
+    const t0 = performance.now();
+    while (s.calSamples.length < CAL_SAMPLES && performance.now() - t0 < 3500) await sleep(100, signal);
+    s.target = { heading: s.lastHeading, speed: 0 };
+    await sleep(400, signal);
+    if (s.calSamples.length < 3) throw new Error('could not measure heading (did Ollie move? is something in the way?)');
+    s.offset = circularMean(s.calSamples);
+    const spread = Math.max(...s.calSamples.map((a) => Math.abs(angleDiff(a, s.offset))));
+    log(`Heading offset ≈ ${Math.round(s.offset)}° (${s.calSamples.length} samples, ±${Math.round(spread)}°)`);
+  } finally {
+    s.calSamples = null;
+  }
 }
 
 async function goTo(target, signal, { arriveCm = 15, timeoutMs = 20_000 } = {}) {
@@ -1279,7 +1306,79 @@ function releaseInputs() {
   s.thumbs.steer = 0;
   s.tank.l = 0;
   s.tank.r = 0;
+  keysDown.clear();
+  s.kbd = false;
 }
+
+// ---------- Keyboard (laptops) ----------
+// W/S or ↑/↓ = throttle, A/D or ←/→ = steer (like the two-thumb layout), Shift = half speed.
+// Space / Esc = STOP. Q/E spin, F flip, B boost, R record, H return home.
+
+const DRIVE_KEYS = {
+  KeyW: 'up', ArrowUp: 'up', KeyS: 'down', ArrowDown: 'down',
+  KeyA: 'left', ArrowLeft: 'left', KeyD: 'right', ArrowRight: 'right',
+};
+
+function typingInField(e) {
+  const el = e.target;
+  return el instanceof HTMLElement && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+}
+
+function applyKeys(shift) {
+  const has = (d) => [...keysDown].some((k) => DRIVE_KEYS[k] === d);
+  const scale = shift ? 0.5 : 1;
+  const throttle = ((has('up') ? 1 : 0) - (has('down') ? 1 : 0)) * scale;
+  const steer = (has('right') ? 1 : 0) - (has('left') ? 1 : 0);
+  const wasDriving = s.kbd;
+  s.kbd = keysDown.size > 0;
+  if (s.kbd) {
+    startThumbs();
+    s.thumbs.throttle = throttle;
+    s.thumbs.steer = steer;
+    if (throttle === 0) sendDrive({ heading: s.lastHeading, speed: 0 });
+  } else if (wasDriving) {
+    s.thumbs.throttle = 0;
+    s.thumbs.steer = 0;
+    endThumbs();
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey || typingInField(e)) return;
+  if (document.querySelector('dialog[open]') && e.code !== 'Escape') return;
+  if (e.code === 'Space' || e.code === 'Escape') {
+    if (!connected() || $('drive-screen')?.hidden) return;
+    e.preventDefault();
+    emergencyStop();
+    return;
+  }
+  if (!connected() || s.aiming || s.tilt) return;
+  if (DRIVE_KEYS[e.code]) {
+    e.preventDefault();               // keep arrows from scrolling the page
+    if (s.seq) return;                // joystick is greyed while a sequence runs; so are the keys
+    keysDown.add(e.code);
+    applyKeys(e.shiftKey);
+    return;
+  }
+  if (e.repeat) return;
+  const actions = {
+    KeyQ: () => triggerTrick('spinLeft'),
+    KeyE: () => triggerTrick('spinRight'),
+    KeyF: () => triggerTrick('flip'),
+    KeyB: () => triggerTrick('boost'),
+    KeyR: () => toggleRecording(),
+    KeyH: () => { if (!s.seq && navReady()) returnHome(); },
+  };
+  if (actions[e.code]) { e.preventDefault(); actions[e.code](); }
+});
+document.addEventListener('keyup', (e) => {
+  if (e.key === 'Shift' && s.kbd) { applyKeys(false); return; }
+  if (!DRIVE_KEYS[e.code] || !keysDown.has(e.code)) return;
+  keysDown.delete(e.code);
+  applyKeys(e.shiftKey);
+});
+// Releasing keys while another window has focus never reaches us: stop instead of driving on.
+window.addEventListener('blur', () => { if (s.kbd) { keysDown.clear(); applyKeys(false); } });
 
 // Aim drag
 const aimPad = $('aim-pad');

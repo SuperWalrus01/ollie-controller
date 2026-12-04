@@ -80,6 +80,19 @@ export function updateOffset(prev, sample, alpha = 0.25) {
   return norm360(prev + alpha * angleDiff(sample, prev));
 }
 
+/** Mean of angles in degrees (handles wrap-around, e.g. 350° and 10° → 0°). Null if empty. */
+export function circularMean(degs) {
+  if (!degs.length) return null;
+  let sx = 0, sy = 0;
+  for (const d of degs) { sx += Math.sin((d * Math.PI) / 180); sy += Math.cos((d * Math.PI) / 180); }
+  return norm360((Math.atan2(sx, sy) * 180) / Math.PI);
+}
+
+/** Minimum time the roll heading must stay put before its velocity says anything about the offset. */
+export const OFFSET_SETTLE_MS = 700;
+/** How far (°) the commanded heading may wander from where it started and still count as "straight". */
+export const OFFSET_STRAIGHT_DEG = 3;
+
 /**
  * Steer from `pose` toward `target` (both in cm, odometer frame).
  * Returns {heading, speed} for Roll, or null once within arriveCm.

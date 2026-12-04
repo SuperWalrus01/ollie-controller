@@ -252,6 +252,7 @@ export class OllieBLE extends BaseLink {
 // ---------------------------------------------------------------------------------------------
 
 const TOP_SPEED_MM_S = 2500;      // speed 255 ≈ 2.5 m/s in the mock
+const MOCK_TURN_DPS = 300;        // the real Ollie turns gradually; an instant turn hid the heading-feedback loop
 const norm360 = (a) => ((a % 360) + 360) % 360;
 const norm180 = (a) => { const d = norm360(a); return d > 180 ? d - 360 : d; };
 const i16 = (v) => { const n = Math.max(-32768, Math.min(32767, Math.round(v))) & 0xffff; return [n >> 8, n & 0xff]; };
@@ -271,6 +272,7 @@ export class MockRobot extends BaseLink {
     // Odometer frame vs roll heading differ by an unknown offset until the app calibrates (like a real robot).
     this.offset = 40;
     this.dir = 40;                 // direction of travel in odometer frame (°)
+    this.dirTarget = 40;           // where a Roll asked it to face; it turns toward it gradually like the real Ollie
     this.x = 0; this.y = 0;        // cm
     this.v = 0; this.vTarget = 0;  // mm/s
     this.motors = null;            // {l, r} signed −255…255 while on raw motors
@@ -338,7 +340,7 @@ export class MockRobot extends BaseLink {
       case 0x30: { // roll
         this.motors = null;
         const heading = (data[1] << 8) | data[2];
-        this.dir = norm360(heading + this.offset);
+        this.dirTarget = norm360(heading + this.offset);
         this.vTarget = (data[0] / 255) * TOP_SPEED_MM_S;
         break;
       }
@@ -353,6 +355,7 @@ export class MockRobot extends BaseLink {
       case 0x01: { // set heading: current direction becomes this heading
         const h = (data[0] << 8) | data[1];
         this.offset = norm360(this.dir - h);
+        this.dirTarget = this.dir;
         break;
       }
       case 0x31: this.boosting = data[0] === 1; break;
@@ -374,7 +377,12 @@ export class MockRobot extends BaseLink {
       const { l, r } = this.motors;
       this.v = ((l + r) / 2 / 255) * TOP_SPEED_MM_S;
       this.dir = norm360(this.dir + ((l - r) / 255) * 400 * dt);
+      this.dirTarget = this.dir;
     } else {
+      const turn = norm360(this.dirTarget - this.dir);
+      const d = turn > 180 ? turn - 360 : turn;
+      const maxTurn = MOCK_TURN_DPS * dt;
+      this.dir = norm360(this.dir + Math.max(-maxTurn, Math.min(maxTurn, d)));
       const target = this.vTarget * (this.boosting ? 1.6 : 1);
       const maxDelta = 4000 * dt;
       this.v += Math.max(-maxDelta, Math.min(maxDelta, target - this.v));
